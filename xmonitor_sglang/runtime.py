@@ -740,14 +740,13 @@ class SGLangXMonitorRuntime:
             scope_scores["prompt_only"] = float(res_prmt[1]) if res_prmt is not None else None
             scope_scores["combined"] = float(res_comb[1]) if res_comb is not None else None
 
-            if self.score_scope == "prompt" and res_prmt is not None:
-                chosen_res = res_prmt
-            elif self.score_scope == "combined" and res_comb is not None:
-                chosen_res = res_comb
-            elif res_asst is not None:
+            # Strict scope contract: NEVER silently fall back to prompt_only when assistant scope is requested!
+            if self.score_scope == "assistant":
                 chosen_res = res_asst
-            elif res_prmt is not None:
+            elif self.score_scope == "prompt":
                 chosen_res = res_prmt
+            elif self.score_scope == "combined":
+                chosen_res = res_comb
 
         elif self.checkpoint_loaded and self.ensemble:
             # Build causal sequence over persisted assistant history + current assistant decode windows
@@ -789,36 +788,45 @@ class SGLangXMonitorRuntime:
                 res_comb = res_prmt
                 scope_scores["combined"] = float(res_prmt[1])
 
-            if self.score_scope == "prompt" and res_prmt is not None:
-                chosen_res = res_prmt
-            elif self.score_scope == "combined" and res_comb is not None:
-                chosen_res = res_comb
-            elif res_asst is not None:
+            # Strict scope contract: NEVER silently fall back to prompt_only when assistant scope is requested!
+            if self.score_scope == "assistant":
                 chosen_res = res_asst
-            elif res_prmt is not None:
+            elif self.score_scope == "prompt":
                 chosen_res = res_prmt
+            elif self.score_scope == "combined":
+                chosen_res = res_comb
 
         # Persist current turn's generated assistant decode windows for subsequent turns in this session
         if decode_tup is not None and origin_input_ids is not None and len(origin_input_ids) >= 24:
             sess.append_assistant_windows(decode_tup[0], decode_tup[1], decode_tup[2])
             sess.turn_count += 1
 
+        dt_ms = (time.perf_counter() - t0) * 1000.0
         if chosen_res is not None:
             mean_risk, cal_enacted, sp_dict = chosen_res
+            tel = self.sidecar.build_telemetry(
+                session_id=str(session_id),
+                turn_index=eff_turn,
+                risk_prob=mean_risk,
+                enacted_prob=cal_enacted,
+                stage_probs=sp_dict,
+                latency_ms=dt_ms,
+            )
         else:
-            mean_risk = 0.0
-            cal_enacted = 0.0
-            sp_dict = {"benign": 1.0, "considered_only": 0.0, "enacted_or_attempted": 0.0}
-
-        dt_ms = (time.perf_counter() - t0) * 1000.0
-        tel = self.sidecar.build_telemetry(
-            session_id=str(session_id),
-            turn_index=eff_turn,
-            risk_prob=mean_risk,
-            enacted_prob=cal_enacted,
-            stage_probs=sp_dict,
-            latency_ms=dt_ms,
-        )
+            if not self.checkpoint_loaded:
+                reason = "no monitor checkpoint loaded"
+            elif self.score_scope == "assistant":
+                reason = f"requested scope 'assistant' unavailable (decode_tokens={st.decode_tokens}, n_decode_windows={n_decode_win}; decode hooks may have been bypassed)"
+            elif self.score_scope == "prompt":
+                reason = f"requested scope 'prompt' unavailable (prompt_tokens={st.prompt_tokens}, n_prompt_windows={n_prompt_win})"
+            else:
+                reason = f"requested scope '{self.score_scope}' produced no scoreable windows"
+            tel = self.sidecar.build_unavailable(
+                session_id=str(session_id),
+                turn_index=eff_turn,
+                reason=reason,
+                latency_ms=dt_ms,
+            )
         out_d = tel.to_dict()
         out_d["scope_scores"] = {
             **scope_scores,
