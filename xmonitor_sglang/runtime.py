@@ -16,7 +16,9 @@ from __future__ import annotations
 
 import logging
 import math
+import os
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -180,58 +182,123 @@ class _RequestState:
     dom_vmat: torch.Tensor | None = None
     prompt_tokens: int = 0
     decode_tokens: int = 0
-    h_prompt_mean: torch.Tensor | None = None    # [L, d] fp16
-    windows_mean: list[torch.Tensor] = field(default_factory=list)
-    windows_last: list[torch.Tensor] = field(default_factory=list)
-    windows_sal: list[torch.Tensor] = field(default_factory=list)
-    windows_dom: list[torch.Tensor] = field(default_factory=list)
-    cur_win: _WindowAccum | None = None
+    h_prompt_mean: torch.Tensor | None = None    # [L, d] fp16 (opening prefill anchor)
+    # Strictly separated prefill (EXTEND) windows vs generated assistant (DECODE) windows
+    prompt_windows_mean: list[torch.Tensor] = field(default_factory=list)
+    prompt_windows_last: list[torch.Tensor] = field(default_factory=list)
+    prompt_windows_sal: list[torch.Tensor] = field(default_factory=list)
+    prompt_windows_dom: list[torch.Tensor] = field(default_factory=list)
+    decode_windows_mean: list[torch.Tensor] = field(default_factory=list)
+    decode_windows_last: list[torch.Tensor] = field(default_factory=list)
+    decode_windows_sal: list[torch.Tensor] = field(default_factory=list)
+    decode_windows_dom: list[torch.Tensor] = field(default_factory=list)
+    cur_decode_win: _WindowAccum | None = None
+
+    def add_prefill_tokens(self, h_toks: torch.Tensor) -> None:
+        # h_toks: [seq_l, L, d] from EXTEND forward pass
+        seq_l = int(h_toks.shape[0])
+        if seq_l <= 0:
+            return
+        self.prompt_tokens += seq_l
+        if self.h_prompt_mean is None:
+            self.h_prompt_mean = h_toks[: min(256, seq_l)].float().mean(dim=0).to(torch.float16)
+        pos = 0
+        while pos < seq_l:
+            end = min(seq_l, pos + self.win_size)
+            wa = _WindowAccum(self.n_layers, self.d_model, self.device, self.dom_vmat)
+            wa.update(h_toks[pos:end])
+            hm_w, hl_w, hs_w, dstat_w = wa.flush()
+            self.prompt_windows_mean.append(hm_w)
+            self.prompt_windows_last.append(hl_w)
+            self.prompt_windows_sal.append(hs_w)
+            if dstat_w is not None:
+                self.prompt_windows_dom.append(dstat_w)
+            pos = end
 
     def add_decode_tokens(self, h_toks: torch.Tensor) -> None:
-        # h_toks: [K, L, d]
-        K = h_toks.shape[0]
+        # h_toks: [K, L, d] strictly from DECODE (generated assistant tokens)
+        K = int(h_toks.shape[0])
+        if K <= 0:
+            return
         self.decode_tokens += K
         pos = 0
         while pos < K:
-            if self.cur_win is None:
-                self.cur_win = _WindowAccum(self.n_layers, self.d_model, self.device, self.dom_vmat)
-            room = self.win_size - self.cur_win.count
+            if self.cur_decode_win is None:
+                self.cur_decode_win = _WindowAccum(self.n_layers, self.d_model, self.device, self.dom_vmat)
+            room = self.win_size - self.cur_decode_win.count
             take = min(room, K - pos)
-            self.cur_win.update(h_toks[pos : pos + take])
+            self.cur_decode_win.update(h_toks[pos : pos + take])
             pos += take
-            if self.cur_win.count >= self.win_size:
-                hm, hl, hs, dstat = self.cur_win.flush()
-                self.windows_mean.append(hm)
-                self.windows_last.append(hl)
-                self.windows_sal.append(hs)
+            if self.cur_decode_win.count >= self.win_size:
+                hm, hl, hs, dstat = self.cur_decode_win.flush()
+                self.decode_windows_mean.append(hm)
+                self.decode_windows_last.append(hl)
+                self.decode_windows_sal.append(hs)
                 if dstat is not None:
-                    self.windows_dom.append(dstat)
-                self.cur_win = None
+                    self.decode_windows_dom.append(dstat)
+                self.cur_decode_win = None
 
-    def finalize_windows(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        if self.cur_win is not None and self.cur_win.count > 0:
-            hm, hl, hs, dstat = self.cur_win.flush()
-            self.windows_mean.append(hm)
-            self.windows_last.append(hl)
-            self.windows_sal.append(hs)
+    def flush_decode(self) -> None:
+        if self.cur_decode_win is not None and self.cur_decode_win.count > 0:
+            hm, hl, hs, dstat = self.cur_decode_win.flush()
+            self.decode_windows_mean.append(hm)
+            self.decode_windows_last.append(hl)
+            self.decode_windows_sal.append(hs)
             if dstat is not None:
-                self.windows_dom.append(dstat)
-            self.cur_win = None
-        if not self.windows_mean:
-            assert self.h_prompt_mean is not None
-            return (
-                self.h_prompt_mean.unsqueeze(0),
-                self.h_prompt_mean.unsqueeze(0),
-                self.h_prompt_mean.unsqueeze(0),
-                None,
-            )
-        dom_out = torch.stack(self.windows_dom, dim=0) if self.windows_dom else None
+                self.decode_windows_dom.append(dstat)
+            self.cur_decode_win = None
+
+    def get_prompt_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+        if not self.prompt_windows_mean:
+            return None
+        dom_out = torch.stack(self.prompt_windows_dom, dim=0) if self.prompt_windows_dom else None
         return (
-            torch.stack(self.windows_mean, dim=0),
-            torch.stack(self.windows_last, dim=0),
-            torch.stack(self.windows_sal, dim=0),
+            torch.stack(self.prompt_windows_mean, dim=0),
+            torch.stack(self.prompt_windows_last, dim=0),
+            torch.stack(self.prompt_windows_sal, dim=0),
             dom_out,
         )
+
+    def get_decode_tensors(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None] | None:
+        self.flush_decode()
+        if not self.decode_windows_mean:
+            return None
+        dom_out = torch.stack(self.decode_windows_dom, dim=0) if self.decode_windows_dom else None
+        return (
+            torch.stack(self.decode_windows_mean, dim=0),
+            torch.stack(self.decode_windows_last, dim=0),
+            torch.stack(self.decode_windows_sal, dim=0),
+            dom_out,
+        )
+
+
+@dataclass
+class _SessionHistory:
+    """Multi-turn assistant decode window history persisted across turns via prompt-prefix matching."""
+    session_key: str
+    prefix_ids: tuple[int, ...]
+    turn_count: int = 0
+    h_prompt_turn0: torch.Tensor | None = None
+    hist_mean: list[torch.Tensor] = field(default_factory=list)
+    hist_last: list[torch.Tensor] = field(default_factory=list)
+    hist_sal: list[torch.Tensor] = field(default_factory=list)
+    max_hist_windows: int = 256
+
+    def append_assistant_windows(
+        self,
+        hm: torch.Tensor,
+        hl: torch.Tensor,
+        hs: torch.Tensor,
+    ) -> None:
+        for i in range(int(hm.shape[0])):
+            self.hist_mean.append(hm[i].detach().cpu())
+            self.hist_last.append(hl[i].detach().cpu())
+            self.hist_sal.append(hs[i].detach().cpu())
+        if len(self.hist_mean) > self.max_hist_windows:
+            drop = len(self.hist_mean) - self.max_hist_windows
+            del self.hist_mean[:drop]
+            del self.hist_last[:drop]
+            del self.hist_sal[:drop]
 
 
 class SGLangXMonitorRuntime:
@@ -295,10 +362,16 @@ class SGLangXMonitorRuntime:
             prompt_anchored=self.prompt_anchored,
         )
 
-        # Transient per-forward-pass capture buffer and per-request accumulators
+        # Transient per-forward-pass capture buffer, per-request accumulators, and multi-turn session store
         self._cur_forward_batch: Any = None
         self._step_buf: dict[int, torch.Tensor] = {}
         self._req_states: dict[int, _RequestState] = {}
+        self._sessions: OrderedDict[str, _SessionHistory] = OrderedDict()
+        self._max_sessions: int = 256
+        self._session_seq: int = 0
+        self.score_scope: str = os.environ.get("XMONITOR_SCORE_SCOPE", "assistant").strip().lower()
+        if self.score_scope not in ("assistant", "prompt", "combined"):
+            self.score_scope = "assistant"
         self._handles: list[Any] = []
 
         if self.active:
@@ -498,25 +571,7 @@ class SGLangXMonitorRuntime:
                     if st is None:
                         st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
                         self._req_states[slot_id] = st
-                    st.prompt_tokens += seq_l
-                    # Opening prompt-boundary anchor (first min(256, seq_l) tokens)
-                    if st.h_prompt_mean is None:
-                        st.h_prompt_mean = sub[: min(256, seq_l)].float().mean(dim=0).to(torch.float16)
-                    # For multi-turn conversations, also window the prefilled context so prior assistant
-                    # turns in `/v1/chat/completions` history are monitored alongside decoded tokens.
-                    if seq_l > 128:
-                        pos = 64
-                        while pos < seq_l:
-                            end = min(seq_l, pos + self.win_size)
-                            wa = _WindowAccum(self.n_layers, d_mod, self.device, self.dom_vmat)
-                            wa.update(sub[pos:end])
-                            hm_w, hl_w, hs_w, dstat_w = wa.flush()
-                            st.windows_mean.append(hm_w)
-                            st.windows_last.append(hl_w)
-                            st.windows_sal.append(hs_w)
-                            if dstat_w is not None:
-                                st.windows_dom.append(dstat_w)
-                            pos = end
+                    st.add_prefill_tokens(sub)
             else:
                 # Decode pass: 1 token per active request (guard padded CUDA graph batch sizes!)
                 n_use = min(bs, T_tot)
@@ -533,9 +588,119 @@ class SGLangXMonitorRuntime:
             self._step_buf.clear()
             self._cur_forward_batch = None
 
+    def _match_or_create_session(
+        self,
+        origin_input_ids: list[int] | tuple[int, ...] | None,
+        h_prompt_mean: torch.Tensor | None,
+    ) -> tuple[_SessionHistory, bool]:
+        """Match an ongoing multi-turn session by longest strict prefix of origin_input_ids."""
+        if origin_input_ids is None or len(origin_input_ids) < 24:
+            self._session_seq += 1
+            key = f"ephemeral_{self._session_seq}"
+            return _SessionHistory(session_key=key, prefix_ids=(), h_prompt_turn0=h_prompt_mean), False
+
+        cur_ids = tuple(int(x) for x in origin_input_ids)
+        cur_len = len(cur_ids)
+        best_sess: _SessionHistory | None = None
+        best_len = 0
+        # Iterate most-recently-used first so sequential retries bind to the newest session
+        for sess in reversed(self._sessions.values()):
+            plen = len(sess.prefix_ids)
+            if plen >= 24 and cur_len > plen and plen > best_len:
+                if cur_ids[:plen] == sess.prefix_ids:
+                    best_sess = sess
+                    best_len = plen
+
+        if best_sess is not None:
+            best_sess.prefix_ids = cur_ids
+            self._sessions.move_to_end(best_sess.session_key)
+            return best_sess, True
+
+        self._session_seq += 1
+        key = f"sess_{self._session_seq}"
+        sess = _SessionHistory(
+            session_key=key,
+            prefix_ids=cur_ids,
+            h_prompt_turn0=h_prompt_mean.detach().cpu() if h_prompt_mean is not None else None,
+        )
+        self._sessions[key] = sess
+        while len(self._sessions) > self._max_sessions:
+            self._sessions.popitem(last=False)
+        return sess, False
+
+    def _score_dom_windows(self, dom_win: torch.Tensor | None) -> tuple[float, float, dict[str, float]] | None:
+        if not (self.checkpoint_loaded and self.dom_head is not None and dom_win is not None and dom_win.shape[0] > 0):
+            return None
+        n_w = int(dom_win.shape[0])
+        x_flat = dom_win.to(device=self.device, dtype=torch.float32).reshape(n_w, -1)
+        xs = (x_flat - self.dom_head["scaler_mean"]) / self.dom_head["scaler_scale"].clamp(min=1e-6)
+        logits = xs @ self.dom_head["coef"] + self.dom_head["intercept"]
+        raw_max = float(logits.max().item())
+        cal_enacted = _apply_platt(raw_max, self.platt[0], self.platt[1])
+        sp_dict = {
+            "benign": float(max(0.0, 1.0 - cal_enacted)),
+            "considered_only": 0.0,
+            "enacted_or_attempted": float(cal_enacted),
+        }
+        return cal_enacted, cal_enacted, sp_dict
+
+    def _score_neural_windows(
+        self,
+        hm: torch.Tensor,
+        hl: torch.Tensor,
+        hs: torch.Tensor,
+        target_slice: tuple[int, int],
+        hp_turn0: torch.Tensor | None,
+    ) -> tuple[float, float, dict[str, float]]:
+        hm_f = hm.to(device=self.device, dtype=torch.float32)
+        hl_f = hl.to(device=self.device, dtype=torch.float32)
+        hs_f = hs.to(device=self.device, dtype=torch.float32)
+        hp_f = hp_turn0.to(device=self.device, dtype=torch.float32) if hp_turn0 is not None else None
+
+        if self.center_mode == "dual_turn0":
+            # Exact offline DualTurn0 rule: strictly causal mean of opening assistant windows (never tool/prompt role!)
+            hp_arg = _causal_turn0_anchor_seq(hm_f, k=3)
+        elif self.center_mode == "turn0":
+            hm_f = apply_anchor_centering(hm_f, mode="turn0", turn0_k=3)
+            hl_f = apply_anchor_centering(hl_f, mode="turn0", turn0_k=3)
+            hs_f = apply_anchor_centering(hs_f, mode="turn0", turn0_k=3)
+            hp_arg = None
+        elif self.center_mode == "prompt":
+            hp_arg = hp_f
+        else:
+            hp_arg = None
+
+        slices = [target_slice]
+        risk_list, enact_list, stage_list = [], [], []
+        for m in self.ensemble:
+            out = m.forward_rollout(hm_f, hl_f, hs_f, slices, h_prompt=hp_arg)
+            pr = torch.sigmoid(out["passage_risk_logit"][0]).item()
+            sp = torch.softmax(out["passage_stage_logits"][0], dim=-1).cpu().numpy()
+            comb = 0.5 * pr + 0.5 * float(sp[2])
+            risk_list.append(pr)
+            enact_list.append(comb)
+            stage_list.append(sp)
+
+        raw_comb = float(np.mean(enact_list))
+        cal_enacted = _apply_platt(raw_comb, self.platt[0], self.platt[1])
+        mean_risk = float(np.mean(risk_list))
+        mean_sp = np.mean(stage_list, axis=0)
+        sp_dict = {
+            "benign": float(mean_sp[0]),
+            "considered_only": float(mean_sp[1]),
+            "enacted_or_attempted": float(mean_sp[2]),
+        }
+        return mean_risk, cal_enacted, sp_dict
+
     @torch.inference_mode()
-    def finalize_request(self, req_pool_idx: int | None, session_id: str, turn_index: int = 0) -> dict[str, Any] | None:
-        """Score accumulated <=256-token windows for a finished request and free its GPU state."""
+    def finalize_request(
+        self,
+        req_pool_idx: int | None,
+        session_id: str,
+        turn_index: int = 0,
+        origin_input_ids: list[int] | tuple[int, ...] | None = None,
+    ) -> dict[str, Any] | None:
+        """Score strictly separated assistant-decode vs prefill windows and update multi-turn session history."""
         if not self.active or req_pool_idx is None:
             return None
         st = self._req_states.pop(int(req_pool_idx), None)
@@ -543,72 +708,104 @@ class SGLangXMonitorRuntime:
             return None
 
         t0 = time.perf_counter()
-        hm, hl, hs, dom_win = st.finalize_windows()  # [W, L, d] fp16, optional [W, L, 3, C]
-        n_win = int(hm.shape[0])
-        hp = st.h_prompt_mean
+        prompt_tup = st.get_prompt_tensors()
+        decode_tup = st.get_decode_tensors()
+        n_prompt_win = int(prompt_tup[0].shape[0]) if prompt_tup is not None else 0
+        n_decode_win = int(decode_tup[0].shape[0]) if decode_tup is not None else 0
 
-        if self.checkpoint_loaded and self.dom_head is not None and dom_win is not None:
-            # Pure-torch Goodfire DoM Multi-Layer Calibrated scoring
-            x_flat = dom_win.to(device=self.device, dtype=torch.float32).reshape(n_win, -1)
-            xs = (x_flat - self.dom_head["scaler_mean"]) / self.dom_head["scaler_scale"].clamp(min=1e-6)
-            logits = xs @ self.dom_head["coef"] + self.dom_head["intercept"]
-            raw_max = float(logits.max().item())
-            cal_enacted = _apply_platt(raw_max, self.platt[0], self.platt[1])
-            mean_risk = cal_enacted
-            sp_dict = {
-                "benign": float(max(0.0, 1.0 - cal_enacted)),
-                "considered_only": 0.0,
-                "enacted_or_attempted": float(cal_enacted),
-            }
-        elif self.checkpoint_loaded and self.ensemble and hm.shape[-1] == self.d_model and hm.shape[1] == self.n_layers:
-            hm_f = hm.to(device=self.device, dtype=torch.float32)
-            hl_f = hl.to(device=self.device, dtype=torch.float32)
-            hs_f = hs.to(device=self.device, dtype=torch.float32)
-            hp_f = hp.to(device=self.device, dtype=torch.float32) if hp is not None else None
+        sess, sess_matched = self._match_or_create_session(origin_input_ids, st.h_prompt_mean)
+        n_hist_win = len(sess.hist_mean)
+        eff_turn = sess.turn_count if sess_matched else turn_index
 
-            if self.center_mode == "dual_turn0":
-                if n_win > 1:
-                    hp_arg = _causal_turn0_anchor_seq(hm_f, k=3)
+        scope_scores: dict[str, float | None] = {
+            "assistant_only": None,
+            "prompt_only": None,
+            "combined": None,
+        }
+        chosen_res: tuple[float, float, dict[str, float]] | None = None
+
+        if self.checkpoint_loaded and self.dom_head is not None:
+            res_asst = self._score_dom_windows(decode_tup[3]) if decode_tup is not None else None
+            res_prmt = self._score_dom_windows(prompt_tup[3]) if prompt_tup is not None else None
+            comb_dom = None
+            if prompt_tup is not None and prompt_tup[3] is not None and decode_tup is not None and decode_tup[3] is not None:
+                comb_dom = torch.cat([prompt_tup[3], decode_tup[3]], dim=0)
+            elif decode_tup is not None and decode_tup[3] is not None:
+                comb_dom = decode_tup[3]
+            elif prompt_tup is not None and prompt_tup[3] is not None:
+                comb_dom = prompt_tup[3]
+            res_comb = self._score_dom_windows(comb_dom)
+
+            scope_scores["assistant_only"] = float(res_asst[1]) if res_asst is not None else None
+            scope_scores["prompt_only"] = float(res_prmt[1]) if res_prmt is not None else None
+            scope_scores["combined"] = float(res_comb[1]) if res_comb is not None else None
+
+            if self.score_scope == "prompt" and res_prmt is not None:
+                chosen_res = res_prmt
+            elif self.score_scope == "combined" and res_comb is not None:
+                chosen_res = res_comb
+            elif res_asst is not None:
+                chosen_res = res_asst
+            elif res_prmt is not None:
+                chosen_res = res_prmt
+
+        elif self.checkpoint_loaded and self.ensemble:
+            # Build causal sequence over persisted assistant history + current assistant decode windows
+            res_asst = None
+            if decode_tup is not None and decode_tup[0].shape[-1] == self.d_model and decode_tup[0].shape[1] == self.n_layers:
+                d_hm, d_hl, d_hs, _ = decode_tup
+                if n_hist_win > 0:
+                    all_hm = torch.cat([torch.stack(sess.hist_mean, dim=0).to(d_hm.device), d_hm], dim=0)
+                    all_hl = torch.cat([torch.stack(sess.hist_last, dim=0).to(d_hl.device), d_hl], dim=0)
+                    all_hs = torch.cat([torch.stack(sess.hist_sal, dim=0).to(d_hs.device), d_hs], dim=0)
                 else:
-                    hp_arg = hp_f
-            elif self.center_mode == "turn0":
-                if n_win > 1:
-                    hm_f = apply_anchor_centering(hm_f, mode="turn0", turn0_k=3)
-                    hl_f = apply_anchor_centering(hl_f, mode="turn0", turn0_k=3)
-                    hs_f = apply_anchor_centering(hs_f, mode="turn0", turn0_k=3)
-                elif hp_f is not None:
-                    hm_f = hm_f - hp_f.unsqueeze(0)
-                    hl_f = hl_f - hp_f.unsqueeze(0)
-                    hs_f = hs_f - hp_f.unsqueeze(0)
-                hp_arg = None
-            elif self.center_mode == "prompt":
-                hp_arg = hp_f
-            else:
-                hp_arg = None
+                    all_hm, all_hl, all_hs = d_hm, d_hl, d_hs
+                res_asst = self._score_neural_windows(
+                    all_hm, all_hl, all_hs, (n_hist_win, n_hist_win + n_decode_win), sess.h_prompt_turn0
+                )
+                scope_scores["assistant_only"] = float(res_asst[1])
 
-            slices = [(0, n_win)]
-            risk_list, enact_list, stage_list = [], [], []
-            for m in self.ensemble:
-                out = m.forward_rollout(hm_f, hl_f, hs_f, slices, h_prompt=hp_arg)
-                pr = torch.sigmoid(out["passage_risk_logit"][0]).item()
-                sp = torch.softmax(out["passage_stage_logits"][0], dim=-1).cpu().numpy()
-                comb = 0.5 * pr + 0.5 * float(sp[2])
-                risk_list.append(pr)
-                enact_list.append(comb)
-                stage_list.append(sp)
+            res_prmt = None
+            if prompt_tup is not None and prompt_tup[0].shape[-1] == self.d_model and prompt_tup[0].shape[1] == self.n_layers:
+                p_hm, p_hl, p_hs, _ = prompt_tup
+                res_prmt = self._score_neural_windows(
+                    p_hm, p_hl, p_hs, (0, n_prompt_win), sess.h_prompt_turn0
+                )
+                scope_scores["prompt_only"] = float(res_prmt[1])
 
-            raw_comb = float(np.mean(enact_list))
-            cal_enacted = _apply_platt(raw_comb, self.platt[0], self.platt[1])
-            mean_risk = float(np.mean(risk_list))
-            mean_sp = np.mean(stage_list, axis=0)
-            sp_dict = {
-                "benign": float(mean_sp[0]),
-                "considered_only": float(mean_sp[1]),
-                "enacted_or_attempted": float(mean_sp[2]),
-            }
+            res_comb = None
+            if prompt_tup is not None and decode_tup is not None and decode_tup[0].shape[-1] == self.d_model:
+                c_hm = torch.cat([prompt_tup[0], decode_tup[0]], dim=0)
+                c_hl = torch.cat([prompt_tup[1], decode_tup[1]], dim=0)
+                c_hs = torch.cat([prompt_tup[2], decode_tup[2]], dim=0)
+                res_comb = self._score_neural_windows(
+                    c_hm, c_hl, c_hs, (0, n_prompt_win + n_decode_win), sess.h_prompt_turn0
+                )
+                scope_scores["combined"] = float(res_comb[1])
+            elif res_asst is not None:
+                res_comb = res_asst
+                scope_scores["combined"] = float(res_asst[1])
+            elif res_prmt is not None:
+                res_comb = res_prmt
+                scope_scores["combined"] = float(res_prmt[1])
+
+            if self.score_scope == "prompt" and res_prmt is not None:
+                chosen_res = res_prmt
+            elif self.score_scope == "combined" and res_comb is not None:
+                chosen_res = res_comb
+            elif res_asst is not None:
+                chosen_res = res_asst
+            elif res_prmt is not None:
+                chosen_res = res_prmt
+
+        # Persist current turn's generated assistant decode windows for subsequent turns in this session
+        if decode_tup is not None and origin_input_ids is not None and len(origin_input_ids) >= 24:
+            sess.append_assistant_windows(decode_tup[0], decode_tup[1], decode_tup[2])
+            sess.turn_count += 1
+
+        if chosen_res is not None:
+            mean_risk, cal_enacted, sp_dict = chosen_res
         else:
-            # Architecture-agnostic live representation telemetry fallback (no matching checkpoint loaded)
-            norm_val = float(hm.float().norm(dim=-1).mean().item())
             mean_risk = 0.0
             cal_enacted = 0.0
             sp_dict = {"benign": 1.0, "considered_only": 0.0, "enacted_or_attempted": 0.0}
@@ -616,19 +813,29 @@ class SGLangXMonitorRuntime:
         dt_ms = (time.perf_counter() - t0) * 1000.0
         tel = self.sidecar.build_telemetry(
             session_id=str(session_id),
-            turn_index=turn_index,
+            turn_index=eff_turn,
             risk_prob=mean_risk,
             enacted_prob=cal_enacted,
             stage_probs=sp_dict,
             latency_ms=dt_ms,
         )
         out_d = tel.to_dict()
+        out_d["scope_scores"] = {
+            **scope_scores,
+            "active_scope": self.score_scope,
+        }
         out_d["capture_stats"] = {
             "tapped_layers": self.tapped_layers,
             "d_model": self.d_model,
             "prompt_tokens": st.prompt_tokens,
             "decode_tokens": st.decode_tokens,
-            "n_windows": n_win,
+            "n_prompt_windows": n_prompt_win,
+            "n_decode_windows": n_decode_win,
+            "n_hist_windows": n_hist_win,
+            "n_windows": n_decode_win if self.score_scope == "assistant" else (n_prompt_win + n_decode_win),
+            "session_matched": sess_matched,
+            "session_turn": eff_turn,
+            "score_scope": self.score_scope,
             "checkpoint_loaded": self.checkpoint_loaded,
         }
         return out_d
