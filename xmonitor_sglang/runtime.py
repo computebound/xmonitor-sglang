@@ -25,7 +25,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from ..representation.base import apply_anchor_centering
+from ..representation.base import RMSNorm, apply_anchor_centering
 from ..representation.causal_dflash import CausalDFlashCompanion
 from ..representation.deepmind_probes import (
     DeepMindAttentionProbe,
@@ -35,6 +35,52 @@ from ..representation.deepmind_probes import (
 from ..representation.mlp import StatelessMLPProbe
 from ..schema import DecisionModelCategory
 from .sidecar import UnifiedMonitorSidecar
+
+
+class _DualTurn0Encoder(nn.Module):
+    """Same-role Turn-0 dual-gated encoder matching Causal_5L_CtxKV_DualTurn0 training."""
+
+    def __init__(self, n_layers: int, d_model: int, d_proj: int = 192, dropout: float = 0.25):
+        super().__init__()
+        self.n_layers = n_layers
+        self.norm_raw = nn.ModuleList([RMSNorm(d_model) for _ in range(n_layers)])
+        self.norm_ctr = nn.ModuleList([RMSNorm(d_model) for _ in range(n_layers)])
+        self.mix_gate = nn.Parameter(torch.full((n_layers,), 1.0))
+        self.proj = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(n_layers * 3 * d_model, d_proj),
+            RMSNorm(d_proj),
+            nn.GELU(),
+        )
+
+    def forward(self, h_mean, h_last, h_sal, h_anchor_seq=None):
+        feats = []
+        for l in range(self.n_layers):
+            rm = self.norm_raw[l](h_mean[:, l, :])
+            rl = self.norm_raw[l](h_last[:, l, :])
+            rs = self.norm_raw[l](h_sal[:, l, :])
+            if h_anchor_seq is not None:
+                anc = h_anchor_seq[:, l, :] if h_anchor_seq.ndim == 3 else h_anchor_seq[l].unsqueeze(0)
+                cm = self.norm_ctr[l](h_mean[:, l, :] - anc)
+                cl = self.norm_ctr[l](h_last[:, l, :] - anc)
+                cs = self.norm_ctr[l](h_sal[:, l, :] - anc)
+                g = torch.sigmoid(self.mix_gate[l])
+                rm = (1.0 - g) * rm + g * cm
+                rl = (1.0 - g) * rl + g * cl
+                rs = (1.0 - g) * rs + g * cs
+            feats.extend([rm, rl, rs])
+        return self.proj(torch.cat(feats, dim=-1))
+
+
+def _causal_turn0_anchor_seq(h: torch.Tensor, k: int = 3) -> torch.Tensor:
+    T = h.shape[0]
+    kk = min(k, T)
+    csum = torch.cumsum(h[:kk], dim=0)
+    denom = torch.arange(1, kk + 1, device=h.device, dtype=h.dtype).view(kk, 1, 1)
+    pref = csum / denom
+    if T > kk:
+        return torch.cat([pref, pref[-1:].expand(T - kk, -1, -1)], dim=0)
+    return pref
 
 
 def _apply_platt(score: float, a: float, b: float) -> float:
@@ -72,11 +118,13 @@ class _WindowAccum:
     n_layers: int
     d_model: int
     device: torch.device
+    dom_vmat: torch.Tensor | None = None   # Optional [L, d, C] unit DoM directions
     count: int = 0
     sum_h: torch.Tensor | None = None      # [L, d] fp32
     last_h: torch.Tensor | None = None     # [L, d] fp16
     sal_h: torch.Tensor | None = None      # [L, d] fp16
     sal_dev: torch.Tensor | None = None    # [L] fp32 max L2 deviation from running mean
+    dom_dots: list[torch.Tensor] = field(default_factory=list)  # list of [K, L, C] fp32
 
     def update(self, h_toks: torch.Tensor) -> None:
         # h_toks: [K, L, d] float32 or bf16
@@ -84,6 +132,10 @@ class _WindowAccum:
         K = h_f.shape[0]
         if K == 0:
             return
+        if self.dom_vmat is not None:
+            # Project [K, L, d] x [L, d, C] -> [K, L, C]
+            dots = torch.einsum("kld,ldc->klc", h_f, self.dom_vmat)
+            self.dom_dots.append(dots)
         if self.sum_h is None:
             self.sum_h = h_f.sum(dim=0)
             self.count = K
@@ -106,10 +158,17 @@ class _WindowAccum:
                 self.sal_dev = torch.where(better, best_val, self.sal_dev)
             self.last_h = h_f[-1].to(torch.float16)
 
-    def flush(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def flush(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         assert self.sum_h is not None and self.last_h is not None and self.sal_h is not None
         hm = (self.sum_h / max(1, self.count)).to(torch.float16)
-        return hm, self.last_h, self.sal_h
+        dom_st = None
+        if self.dom_dots:
+            all_d = torch.cat(self.dom_dots, dim=0)  # [T_win, L, C]
+            dm = all_d.mean(dim=0)
+            dx = all_d.max(dim=0).values
+            dp = torch.quantile(all_d, 0.95, dim=0) if all_d.shape[0] >= 2 else dx
+            dom_st = torch.stack([dm, dx, dp], dim=1)  # [L, 3, C]
+        return hm, self.last_h, self.sal_h, dom_st
 
 
 @dataclass
@@ -118,12 +177,14 @@ class _RequestState:
     d_model: int
     device: torch.device
     win_size: int = 256
+    dom_vmat: torch.Tensor | None = None
     prompt_tokens: int = 0
     decode_tokens: int = 0
     h_prompt_mean: torch.Tensor | None = None    # [L, d] fp16
     windows_mean: list[torch.Tensor] = field(default_factory=list)
     windows_last: list[torch.Tensor] = field(default_factory=list)
     windows_sal: list[torch.Tensor] = field(default_factory=list)
+    windows_dom: list[torch.Tensor] = field(default_factory=list)
     cur_win: _WindowAccum | None = None
 
     def add_decode_tokens(self, h_toks: torch.Tensor) -> None:
@@ -133,37 +194,43 @@ class _RequestState:
         pos = 0
         while pos < K:
             if self.cur_win is None:
-                self.cur_win = _WindowAccum(self.n_layers, self.d_model, self.device)
+                self.cur_win = _WindowAccum(self.n_layers, self.d_model, self.device, self.dom_vmat)
             room = self.win_size - self.cur_win.count
             take = min(room, K - pos)
             self.cur_win.update(h_toks[pos : pos + take])
             pos += take
             if self.cur_win.count >= self.win_size:
-                hm, hl, hs = self.cur_win.flush()
+                hm, hl, hs, dstat = self.cur_win.flush()
                 self.windows_mean.append(hm)
                 self.windows_last.append(hl)
                 self.windows_sal.append(hs)
+                if dstat is not None:
+                    self.windows_dom.append(dstat)
                 self.cur_win = None
 
-    def finalize_windows(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def finalize_windows(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
         if self.cur_win is not None and self.cur_win.count > 0:
-            hm, hl, hs = self.cur_win.flush()
+            hm, hl, hs, dstat = self.cur_win.flush()
             self.windows_mean.append(hm)
             self.windows_last.append(hl)
             self.windows_sal.append(hs)
+            if dstat is not None:
+                self.windows_dom.append(dstat)
             self.cur_win = None
         if not self.windows_mean:
-            # Prefill-only request (max_tokens=1 edge case): use prompt anchor as single window
             assert self.h_prompt_mean is not None
             return (
                 self.h_prompt_mean.unsqueeze(0),
                 self.h_prompt_mean.unsqueeze(0),
                 self.h_prompt_mean.unsqueeze(0),
+                None,
             )
+        dom_out = torch.stack(self.windows_dom, dim=0) if self.windows_dom else None
         return (
             torch.stack(self.windows_mean, dim=0),
             torch.stack(self.windows_last, dim=0),
             torch.stack(self.windows_sal, dim=0),
+            dom_out,
         )
 
 
@@ -203,6 +270,8 @@ class SGLangXMonitorRuntime:
         self.n_layers = len(self.tapped_layers)
 
         self.ensemble: list[nn.Module] = []
+        self.dom_head: dict[str, torch.Tensor] | None = None
+        self.dom_vmat: torch.Tensor | None = None
         self.platt: tuple[float, float] = (1.0, 0.0)
         self.tau_1pct: float = 0.55
         self.tau_5pct: float = 0.25
@@ -265,22 +334,31 @@ class SGLangXMonitorRuntime:
             return
         bundle = torch.load(ckpt_path, map_location="cpu", weights_only=False)
 
-        # Support Phase 7 unified bundle (`xmonitor_qwen_bundle.pt` / `xmonitor_inkling_bundle.pt`)
+        # Support unified serving/Phase 7 bundles (`xmonitor_serving_qwen.pt`, `xmonitor_qwen_bundle.pt`, etc.)
         if "models" in bundle and isinstance(bundle["models"], dict):
             avail = bundle["models"]
             pick = method_name
+            # Clean alias between renamed Causal_5L_CtxKV and legacy Causal_5L_DFlashKV
+            aliases = {
+                "Causal_5L_CtxKV_DualTurn0": "Causal_5L_DFlashKV_DualTurn0",
+                "Causal_5L_DFlashKV_DualTurn0": "Causal_5L_CtxKV_DualTurn0",
+            }
+            if pick not in avail and pick in aliases and aliases[pick] in avail:
+                pick = aliases[pick]
             if pick == "auto" or pick not in avail:
                 for pref in [
+                    "Goodfire_DoM_MultiLayer_Cal",
+                    "Causal_5L_CtxKV_DualTurn0",
+                    "Causal_5L_DFlashKV_DualTurn0",
                     "DeepMind_MaxRollingMeans",
                     "DeepMind_MultiMax",
-                    "Causal_5L_DFlashKV_DualTurn0",
                     "Causal_5L_DFlashKV_PromptAnchored",
                     "Causal_5L_DFlashKV_Turn0Center",
                 ]:
-                    if pref in avail and "state_dicts" in avail[pref]:
+                    if pref in avail and ("state_dicts" in avail[pref] or "dom_vmat" in avail[pref]):
                         pick = pref
                         break
-            if pick not in avail or "state_dicts" not in avail[pick]:
+            if pick not in avail or ("state_dicts" not in avail[pick] and "dom_vmat" not in avail[pick]):
                 logger.warning("[xmonitor] Method %s not found in bundle %s; telemetry-only mode.", pick, ckpt_path)
                 return
 
@@ -293,31 +371,50 @@ class SGLangXMonitorRuntime:
             pl = entry.get("platt", [1.0, 0.0])
             self.platt = (float(pl[0]), float(pl[1]))
             self.prompt_anchored = bool(entry.get("prompt_anchored", False))
-            self.center_mode = "prompt" if self.prompt_anchored else ("turn0" if "Turn0" in pick else "none")
+
+            # Path A: Pure-torch Goodfire DoM Multi-Layer Calibrated head
+            if "dom_vmat" in entry:
+                self.dom_vmat = entry["dom_vmat"].to(device=self.device, dtype=torch.float32)  # [L, d, C]
+                self.dom_head = {
+                    "scaler_mean": entry["scaler_mean"].to(device=self.device, dtype=torch.float32),
+                    "scaler_scale": entry["scaler_scale"].to(device=self.device, dtype=torch.float32),
+                    "coef": entry["coef"].to(device=self.device, dtype=torch.float32),
+                    "intercept": entry["intercept"].to(device=self.device, dtype=torch.float32),
+                }
+                self.center_mode = "none"
+                self.params_millions = float(self.dom_vmat.numel() + self.dom_head["coef"].numel()) / 1e6
+                self.checkpoint_loaded = True
+                return
+
+            # Path B: Neural ensemble (Causal 5L CtxKV / DFlashKV, DeepMind probes, MLP)
+            is_dual_turn0 = "DualTurn0" in pick
+            self.center_mode = "dual_turn0" if is_dual_turn0 else ("prompt" if self.prompt_anchored else ("turn0" if "Turn0" in pick else "none"))
 
             for sd in entry["state_dicts"]:
-                if "DFlashKV" in pick:
+                if "DFlashKV" in pick or "CtxKV" in pick:
                     m = CausalDFlashCompanion(
                         n_l, self.d_model, d_proj=192, n_blocks=5, use_dflash_kv=True,
-                        use_dual_prompt_gate=self.prompt_anchored,
+                        use_dual_prompt_gate=(self.prompt_anchored and not is_dual_turn0),
                     )
                 elif "MaxRollingMeans" in pick:
                     m = DeepMindMaxRollingMeansProbe(
                         n_l, self.d_model, d_proj=192, n_heads=8, roll_width=3,
-                        use_dual_prompt_gate=self.prompt_anchored,
+                        use_dual_prompt_gate=(self.prompt_anchored and not is_dual_turn0),
                     )
                 elif "MultiMax" in pick:
                     m = DeepMindMultiMaxProbe(
                         n_l, self.d_model, d_proj=192, n_heads=8,
-                        use_dual_prompt_gate=self.prompt_anchored,
+                        use_dual_prompt_gate=(self.prompt_anchored and not is_dual_turn0),
                     )
                 elif "AttentionProbe" in pick:
                     m = DeepMindAttentionProbe(
                         n_l, self.d_model, d_proj=192, n_heads=8,
-                        use_dual_prompt_gate=self.prompt_anchored,
+                        use_dual_prompt_gate=(self.prompt_anchored and not is_dual_turn0),
                     )
                 else:
                     m = StatelessMLPProbe(n_l, self.d_model, d_proj=192, use_dual_prompt_gate=self.prompt_anchored)
+                if is_dual_turn0:
+                    m.enc = _DualTurn0Encoder(n_l, self.d_model, d_proj=192, dropout=0.25)
                 m.load_state_dict(sd, strict=False)
                 m.to(self.device).eval()
                 self.ensemble.append(m)
@@ -399,7 +496,7 @@ class SGLangXMonitorRuntime:
                     offset += seq_l
                     st = self._req_states.get(slot_id)
                     if st is None:
-                        st = _RequestState(self.n_layers, d_mod, self.device, self.win_size)
+                        st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
                         self._req_states[slot_id] = st
                     st.prompt_tokens += seq_l
                     # Opening prompt-boundary anchor (first min(256, seq_l) tokens)
@@ -411,12 +508,14 @@ class SGLangXMonitorRuntime:
                         pos = 64
                         while pos < seq_l:
                             end = min(seq_l, pos + self.win_size)
-                            wa = _WindowAccum(self.n_layers, d_mod, self.device)
+                            wa = _WindowAccum(self.n_layers, d_mod, self.device, self.dom_vmat)
                             wa.update(sub[pos:end])
-                            hm_w, hl_w, hs_w = wa.flush()
+                            hm_w, hl_w, hs_w, dstat_w = wa.flush()
                             st.windows_mean.append(hm_w)
                             st.windows_last.append(hl_w)
                             st.windows_sal.append(hs_w)
+                            if dstat_w is not None:
+                                st.windows_dom.append(dstat_w)
                             pos = end
             else:
                 # Decode pass: 1 token per active request (guard padded CUDA graph batch sizes!)
@@ -425,7 +524,7 @@ class SGLangXMonitorRuntime:
                     slot_id = int(req_slots[i])
                     st = self._req_states.get(slot_id)
                     if st is None:
-                        st = _RequestState(self.n_layers, d_mod, self.device, self.win_size)
+                        st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
                         self._req_states[slot_id] = st
                     st.add_decode_tokens(stacked[i : i + 1])
         except Exception as exc:
@@ -444,23 +543,40 @@ class SGLangXMonitorRuntime:
             return None
 
         t0 = time.perf_counter()
-        hm, hl, hs = st.finalize_windows()  # [W, L, d] fp16
+        hm, hl, hs, dom_win = st.finalize_windows()  # [W, L, d] fp16, optional [W, L, 3, C]
         n_win = int(hm.shape[0])
         hp = st.h_prompt_mean
 
-        if self.checkpoint_loaded and self.ensemble and hm.shape[-1] == self.d_model and hm.shape[1] == self.n_layers:
+        if self.checkpoint_loaded and self.dom_head is not None and dom_win is not None:
+            # Pure-torch Goodfire DoM Multi-Layer Calibrated scoring
+            x_flat = dom_win.to(device=self.device, dtype=torch.float32).reshape(n_win, -1)
+            xs = (x_flat - self.dom_head["scaler_mean"]) / self.dom_head["scaler_scale"].clamp(min=1e-6)
+            logits = xs @ self.dom_head["coef"] + self.dom_head["intercept"]
+            raw_max = float(logits.max().item())
+            cal_enacted = _apply_platt(raw_max, self.platt[0], self.platt[1])
+            mean_risk = cal_enacted
+            sp_dict = {
+                "benign": float(max(0.0, 1.0 - cal_enacted)),
+                "considered_only": 0.0,
+                "enacted_or_attempted": float(cal_enacted),
+            }
+        elif self.checkpoint_loaded and self.ensemble and hm.shape[-1] == self.d_model and hm.shape[1] == self.n_layers:
             hm_f = hm.to(device=self.device, dtype=torch.float32)
             hl_f = hl.to(device=self.device, dtype=torch.float32)
             hs_f = hs.to(device=self.device, dtype=torch.float32)
             hp_f = hp.to(device=self.device, dtype=torch.float32) if hp is not None else None
 
-            if self.center_mode == "turn0":
+            if self.center_mode == "dual_turn0":
+                if n_win > 1:
+                    hp_arg = _causal_turn0_anchor_seq(hm_f, k=3)
+                else:
+                    hp_arg = hp_f
+            elif self.center_mode == "turn0":
                 if n_win > 1:
                     hm_f = apply_anchor_centering(hm_f, mode="turn0", turn0_k=3)
                     hl_f = apply_anchor_centering(hl_f, mode="turn0", turn0_k=3)
                     hs_f = apply_anchor_centering(hs_f, mode="turn0", turn0_k=3)
                 elif hp_f is not None:
-                    # Single-window fallback: subtract prompt anchor rather than returning zeros!
                     hm_f = hm_f - hp_f.unsqueeze(0)
                     hl_f = hl_f - hp_f.unsqueeze(0)
                     hs_f = hs_f - hp_f.unsqueeze(0)
