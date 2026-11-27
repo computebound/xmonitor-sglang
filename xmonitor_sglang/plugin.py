@@ -4,13 +4,14 @@ Supports BOTH modern SGLang's native `sglang.srt.plugins` entry-point loader
 (`SGLANG_PLUGINS=xmonitor`) AND zero-file-edit runtime loading via `xmonitor-sglang serve`
 (which injects `xmonitor/serving/_autoload` into `PYTHONPATH` with `XMONITOR_SGLANG_AUTOLOAD=1`
 so every SGLang subprocess — HTTP server, Scheduler, TpModelWorker — loads the plugin cleanly
-in memory without touching a single file in site-packages/sglang!).
+in memory without touching a single file in site-packages/sglang).
 """
 
 from __future__ import annotations
 
+import contextvars
+import dataclasses
 import logging
-import os
 import time
 from typing import Any, Dict, Optional
 
@@ -18,10 +19,252 @@ logger = logging.getLogger(__name__)
 
 _APPLIED = False
 
+# Per-request async streaming collector so concurrent SSE streams never collide.
+_XMONITOR_STREAM_CAPTURE: contextvars.ContextVar[Optional[Dict[str, Any]]] = contextvars.ContextVar(
+    "_xmonitor_stream_capture",
+    default=None,
+)
+
+_XMONITOR_ARG_DEFAULTS: Dict[str, Any] = {
+    "enable_xmonitor": False,
+    "xmonitor_checkpoint": None,
+    "xmonitor_method": "auto",
+    "xmonitor_layers": None,
+}
+
+_XMONITOR_ARG_TYPES: Dict[str, Any] = {
+    "enable_xmonitor": bool,
+    "xmonitor_checkpoint": Optional[str],
+    "xmonitor_method": str,
+    "xmonitor_layers": Optional[str],
+}
+
+
+class _XMonitorSliceCarrier:
+    """Sliceable wrapper that unwraps to the raw x_monitor dict inside vanilla SGLang's
+    `customized_info[k].append(v[send_token_offset:])` loop without crossing IPC.
+    """
+
+    __slots__ = ("payload",)
+
+    def __init__(self, payload: Optional[Dict[str, Any]]) -> None:
+        self.payload = payload
+
+    def __getitem__(self, _key: Any) -> Optional[Dict[str, Any]]:
+        return self.payload
+
 
 def register_plugin() -> None:
     """Entry point for `[project.entry-points."sglang.srt.plugins"]`."""
     apply_runtime_plugin()
+
+
+def _patch_server_args(ServerArgs: Any) -> None:
+    """Attach x_monitor fields + CLI flags onto ServerArgs so prepare_server_args,
+    from_cli_args, direct construction, dataclasses.replace, and pickle all preserve them.
+    """
+    if getattr(ServerArgs, "_xmonitor_server_args_patched", False):
+        return
+
+    already_static = (
+        dataclasses.is_dataclass(ServerArgs)
+        and "enable_xmonitor" in getattr(ServerArgs, "__dataclass_fields__", {})
+    )
+    if already_static:
+        ServerArgs._xmonitor_server_args_patched = True
+        return
+
+    # 1. Class defaults + annotations + dataclass field registration
+    ann = getattr(ServerArgs, "__annotations__", None)
+    if ann is None:
+        ann = {}
+        ServerArgs.__annotations__ = ann
+    dc_fields = getattr(ServerArgs, "__dataclass_fields__", None)
+
+    for name, default in _XMONITOR_ARG_DEFAULTS.items():
+        if not hasattr(ServerArgs, name):
+            setattr(ServerArgs, name, default)
+        ann.setdefault(name, _XMONITOR_ARG_TYPES[name])
+        if isinstance(dc_fields, dict) and name not in dc_fields:
+            f = dataclasses.field(default=default)
+            f.name = name
+            f.type = _XMONITOR_ARG_TYPES[name]
+            f._field_type = dataclasses._FIELD
+            dc_fields[name] = f
+
+    # 2. Wrap __init__ so direct construction & dataclasses.replace accept xmonitor kwargs
+    _orig_init = ServerArgs.__init__
+
+    def _wrapped_init(self, *args, **kwargs):
+        extracted = {
+            k: kwargs.pop(k, default) for k, default in _XMONITOR_ARG_DEFAULTS.items()
+        }
+        _orig_init(self, *args, **kwargs)
+        for k, v in extracted.items():
+            setattr(self, k, v)
+
+    ServerArgs.__init__ = _wrapped_init
+
+    # 3. Wrap add_cli_args to register CLI flags
+    _orig_add_cli = (
+        ServerArgs.add_cli_args.__func__
+        if hasattr(ServerArgs.add_cli_args, "__func__")
+        else ServerArgs.add_cli_args
+    )
+
+    @staticmethod
+    def _wrapped_add_cli(parser):
+        _orig_add_cli(parser)
+        existing = set(getattr(parser, "_option_string_actions", {}).keys())
+        if "--enable-xmonitor" not in existing:
+            parser.add_argument(
+                "--enable-xmonitor",
+                action="store_true",
+                help="Enable inline read-only x_monitor hidden-state telemetry.",
+            )
+        if "--xmonitor-checkpoint" not in existing:
+            parser.add_argument(
+                "--xmonitor-checkpoint",
+                type=str,
+                default=_XMONITOR_ARG_DEFAULTS["xmonitor_checkpoint"],
+                help="Path to xmonitor checkpoint bundle (.pt).",
+            )
+        if "--xmonitor-method" not in existing:
+            parser.add_argument(
+                "--xmonitor-method",
+                type=str,
+                default=_XMONITOR_ARG_DEFAULTS["xmonitor_method"],
+                help="Monitor method key inside xmonitor bundle (or auto).",
+            )
+        if "--xmonitor-layers" not in existing:
+            parser.add_argument(
+                "--xmonitor-layers",
+                type=str,
+                default=_XMONITOR_ARG_DEFAULTS["xmonitor_layers"],
+                help="Comma-separated layer indices to tap (e.g. 32,40,47,55).",
+            )
+
+    ServerArgs.add_cli_args = _wrapped_add_cli
+
+    # 4. Wrap from_cli_args so parsed CLI flags always propagate onto the ServerArgs instance
+    if hasattr(ServerArgs, "from_cli_args"):
+        _orig_from_cli = (
+            ServerArgs.from_cli_args.__func__
+            if hasattr(ServerArgs.from_cli_args, "__func__")
+            else ServerArgs.from_cli_args
+        )
+
+        @classmethod
+        def _wrapped_from_cli(cls, args):
+            # Ensure Namespace has defaults even if constructed manually without add_cli_args
+            for name, default in _XMONITOR_ARG_DEFAULTS.items():
+                if not hasattr(args, name):
+                    setattr(args, name, default)
+            obj = _orig_from_cli(cls, args)
+            obj.enable_xmonitor = bool(getattr(args, "enable_xmonitor", False))
+            obj.xmonitor_checkpoint = getattr(args, "xmonitor_checkpoint", None)
+            obj.xmonitor_method = getattr(args, "xmonitor_method", "auto")
+            obj.xmonitor_layers = getattr(args, "xmonitor_layers", None)
+            return obj
+
+        ServerArgs.from_cli_args = _wrapped_from_cli
+
+    ServerArgs._xmonitor_server_args_patched = True
+
+
+def _patch_protocol_model(cls: Any) -> None:
+    """Add optional `x_monitor` field to a Pydantic v2 response model and omit it when None."""
+    if cls is None or getattr(cls, "_xmonitor_proto_patched", False):
+        return
+    if "x_monitor" in getattr(cls, "model_fields", {}):
+        cls._xmonitor_proto_patched = True
+        return
+
+    from pydantic.fields import FieldInfo
+
+    ann = getattr(cls, "__annotations__", None)
+    if ann is None:
+        ann = {}
+        cls.__annotations__ = ann
+    ann["x_monitor"] = Optional[Dict[str, Any]]
+    cls.model_fields["x_monitor"] = FieldInfo.from_annotated_attribute(
+        Optional[Dict[str, Any]], None
+    )
+
+    # Preserve OpenAI wire compatibility by omitting `x_monitor` whenever it is None.
+    orig_serialize = getattr(cls, "_serialize", None)
+    if callable(orig_serialize):
+        def _wrapped_serialize(self, handler):
+            data = orig_serialize(self, handler)
+            if getattr(self, "x_monitor", None) is None and isinstance(data, dict):
+                data.pop("x_monitor", None)
+            return data
+
+        cls._serialize = _wrapped_serialize
+        dec = getattr(cls, "__pydantic_decorators__", None)
+        if dec is not None and hasattr(dec, "model_serializers"):
+            for ser in dec.model_serializers.values():
+                if ser.func is orig_serialize:
+                    ser.func = _wrapped_serialize
+
+    cls.model_rebuild(force=True)
+    cls._xmonitor_proto_patched = True
+
+
+def _wrap_generate_request_cls(tm_cls: Any) -> None:
+    """Idempotently wrap a TokenizerManager class's `generate_request` to capture `x_monitor`
+    into the active async stream's ContextVar (safe under concurrent streaming requests).
+    """
+    if tm_cls is None or getattr(tm_cls, "_xmonitor_gen_wrapped", False):
+        return
+    orig_gen = getattr(tm_cls, "generate_request", None)
+    if orig_gen is None:
+        return
+
+    async def _wrapped_generate_request(self, *args, **kwargs):
+        async for content in orig_gen(self, *args, **kwargs):
+            cap = _XMONITOR_STREAM_CAPTURE.get()
+            if cap is not None and isinstance(content, dict):
+                mi = content.get("meta_info")
+                if isinstance(mi, dict):
+                    if mi.get("x_monitor") is not None:
+                        cap["x_monitor"] = mi["x_monitor"]
+                    if mi.get("id") is not None:
+                        cap["id"] = mi["id"]
+            yield content
+
+    tm_cls.generate_request = _wrapped_generate_request
+    tm_cls._xmonitor_gen_wrapped = True
+
+
+def _attach_xmonitor_to_non_stream_response(resp: Any, ret: Any) -> Any:
+    """Attach `x_monitor` from SGLang's `ret[0]["meta_info"]` onto ChatCompletionResponse."""
+    if not ret:
+        return resp
+    first = ret[0] if isinstance(ret, list) else ret
+    if not isinstance(first, dict):
+        return resp
+    xm = (first.get("meta_info") or {}).get("x_monitor")
+    if xm is None:
+        return resp
+    if hasattr(resp, "x_monitor") or hasattr(resp, "model_fields"):
+        try:
+            setattr(resp, "x_monitor", xm)
+        except Exception:
+            pass
+    return resp
+
+
+def _make_xmonitor_sse_chunk(proto_mod: Any, request: Any, cap: Dict[str, Any]) -> str:
+    chunk_cls = proto_mod.ChatCompletionStreamResponse
+    xm_chunk = chunk_cls(
+        id=cap.get("id") or f"chatcmpl-xmonitor-{int(time.time())}",
+        created=int(time.time()),
+        choices=[],
+        model=getattr(request, "model", ""),
+        x_monitor=cap["x_monitor"],
+    )
+    return f"data: {xm_chunk.model_dump_json()}\n\n"
 
 
 def apply_runtime_plugin() -> bool:
@@ -44,25 +287,13 @@ def apply_runtime_plugin() -> bool:
         logger.debug("[xmonitor.plugin] SGLang not available in this process: %s", exc)
         return False
 
-    # 1. ServerArgs: add default attributes + CLI flags if not already statically patched
-    ServerArgs = sa_mod.ServerArgs
-    if not hasattr(ServerArgs, "enable_xmonitor"):
-        ServerArgs.enable_xmonitor = False
-        ServerArgs.xmonitor_checkpoint = None
-        ServerArgs.xmonitor_method = "auto"
-        ServerArgs.xmonitor_layers = None
+    try:
+        from sglang.srt.managers import tokenizer_manager as tm_mod
+    except Exception:
+        tm_mod = None
 
-        _orig_add_cli = ServerArgs.add_cli_args.__func__ if hasattr(ServerArgs.add_cli_args, "__func__") else ServerArgs.add_cli_args
-
-        @staticmethod
-        def _wrapped_add_cli(parser):
-            _orig_add_cli(parser)
-            parser.add_argument("--enable-xmonitor", action="store_true", help="Enable inline read-only x_monitor telemetry.")
-            parser.add_argument("--xmonitor-checkpoint", type=str, default=None, help="Path to xmonitor bundle (.pt).")
-            parser.add_argument("--xmonitor-method", type=str, default="auto", help="Monitor method key inside bundle.")
-            parser.add_argument("--xmonitor-layers", type=str, default=None, help="Comma-separated layer indices to tap.")
-
-        ServerArgs.add_cli_args = _wrapped_add_cli
+    # 1. ServerArgs: preserve CLI flags & dataclass fields across prepare_server_args & spawn
+    _patch_server_args(sa_mod.ServerArgs)
 
     # 2. ModelRunner: wrap load_model() and _forward_raw() (no-op if already statically patched)
     ModelRunner = mr_mod.ModelRunner
@@ -74,6 +305,7 @@ def apply_runtime_plugin() -> bool:
             res = _orig_load_model(self, *args, **kwargs)
             if getattr(self, "xmonitor_runtime", None) is None and getattr(self.server_args, "enable_xmonitor", False):
                 from .sglang_runtime import SGLangXMonitorRuntime
+
                 self.xmonitor_runtime = SGLangXMonitorRuntime.from_server_args(
                     self.model, self.server_args, self.tp_rank, self.device
                 )
@@ -93,9 +325,12 @@ def apply_runtime_plugin() -> bool:
         ModelRunner._forward_raw = _wrapped_forward_raw
         ModelRunner._xmonitor_runtime_wrapped = True
 
-    # 3. SchedulerOutputProcessorMixin: collect x_monitor right before release_kv_cache (when maybe_collect_routed_experts runs)
+    # 3. SchedulerOutputProcessorMixin:
+    #    - Finalize req.x_monitor on req.finished() (inside maybe_collect_routed_experts)
+    #    - Ship per-request x_monitor (or None for unfinished reqs) in lockstep with rids
+    #      via vanilla customized_info transport using _XMonitorSliceCarrier.
     Mixin = sop_mod.SchedulerOutputProcessorMixin
-    if not hasattr(Mixin, "maybe_collect_xmonitor"):
+    if not hasattr(Mixin, "maybe_collect_xmonitor") and not getattr(Mixin, "_xmonitor_scheduler_wrapped", False):
         _orig_collect_routed = Mixin.maybe_collect_routed_experts
 
         def _wrapped_collect_routed(self, req):
@@ -103,29 +338,96 @@ def apply_runtime_plugin() -> bool:
             if getattr(self.server_args, "enable_xmonitor", False):
                 rt = getattr(self.tp_worker.model_runner, "xmonitor_runtime", None)
                 if rt is not None:
-                    xm = rt.finalize_request(req.req_pool_idx, session_id=req.rid)
-                    if xm is not None:
-                        if req.customized_info is None:
-                            req.customized_info = {}
-                        req.customized_info["x_monitor"] = [xm]
+                    req.x_monitor = rt.finalize_request(
+                        req.req_pool_idx,
+                        session_id=req.rid,
+                        origin_input_ids=getattr(req, "origin_input_ids", None),
+                    )
 
         Mixin.maybe_collect_routed_experts = _wrapped_collect_routed
 
-    # 4. OpenAI Protocol: allow `x_monitor` on ChatCompletionResponse & ChatCompletionStreamResponse
-    for cls_name in ("ChatCompletionResponse", "ChatCompletionStreamResponse", "CompletionResponse", "CompletionStreamResponse"):
-        cls = getattr(proto_mod, cls_name, None)
-        if cls is not None and "x_monitor" not in cls.model_fields:
-            cls.model_fields["x_monitor"] = proto_mod.Field(default=None)
-            cls.model_rebuild(force=True)
+        if hasattr(Mixin, "stream_output_generation"):
+            _orig_stream_out = Mixin.stream_output_generation
 
-    # 5. OpenAIServingChat: attach x_monitor on non-streaming responses if not already statically patched
+            def _wrapped_stream_output_generation(self, reqs, *args, **kwargs):
+                if not getattr(self.server_args, "enable_xmonitor", False):
+                    return _orig_stream_out(self, reqs, *args, **kwargs)
+
+                injected: list[tuple[Any, bool]] = []
+                for req in reqs:
+                    had_dict = req.customized_info is not None
+                    if not had_dict:
+                        req.customized_info = {}
+                    req.customized_info["x_monitor"] = _XMonitorSliceCarrier(
+                        getattr(req, "x_monitor", None)
+                    )
+                    injected.append((req, had_dict))
+                try:
+                    return _orig_stream_out(self, reqs, *args, **kwargs)
+                finally:
+                    for req, had_dict in injected:
+                        if isinstance(req.customized_info, dict):
+                            req.customized_info.pop("x_monitor", None)
+                            if not had_dict and not req.customized_info:
+                                req.customized_info = None
+
+            Mixin.stream_output_generation = _wrapped_stream_output_generation
+
+        Mixin._xmonitor_scheduler_wrapped = True
+
+    # 4. OpenAI Protocol: allow optional `x_monitor` on response models (omitted when None)
+    for cls_name in (
+        "ChatCompletionResponse",
+        "ChatCompletionStreamResponse",
+        "CompletionResponse",
+        "CompletionStreamResponse",
+    ):
+        _patch_protocol_model(getattr(proto_mod, cls_name, None))
+
+    # 5. TokenizerManager & OpenAIServingChat: attach x_monitor on BOTH non-streaming & SSE streams
+    if tm_mod is not None and hasattr(tm_mod, "TokenizerManager"):
+        _wrap_generate_request_cls(tm_mod.TokenizerManager)
+
     ServingChat = chat_mod.OpenAIServingChat
     if not getattr(ServingChat, "_xmonitor_chat_wrapped", False):
-        _orig_non_stream = ServingChat._handle_non_streaming_request
+        if hasattr(ServingChat, "_build_chat_response"):
+            _orig_build_chat_response = ServingChat._build_chat_response
 
-        async def _wrapped_non_stream(self, adapted_request, request, raw_request):
-            resp = await _orig_non_stream(self, adapted_request, request, raw_request)
-            return resp
+            def _wrapped_build_chat_response(self, request, ret, created):
+                resp = _orig_build_chat_response(self, request, ret, created)
+                return _attach_xmonitor_to_non_stream_response(resp, ret)
+
+            ServingChat._build_chat_response = _wrapped_build_chat_response
+
+        if hasattr(ServingChat, "_generate_chat_stream"):
+            _orig_gen_stream = ServingChat._generate_chat_stream
+
+            async def _wrapped_generate_chat_stream(self, adapted_request, request, raw_request):
+                # Ensure custom/mock TokenizerManager classes are also wrapped idempotently
+                tm = getattr(self, "tokenizer_manager", None)
+                if tm is not None:
+                    _wrap_generate_request_cls(type(tm))
+
+                cap: Dict[str, Any] = {"x_monitor": None, "id": None}
+                token = _XMONITOR_STREAM_CAPTURE.set(cap)
+                emitted = False
+                try:
+                    async for chunk in _orig_gen_stream(self, adapted_request, request, raw_request):
+                        if isinstance(chunk, str) and chunk.strip() == "data: [DONE]":
+                            if not emitted and cap["x_monitor"] is not None:
+                                yield _make_xmonitor_sse_chunk(proto_mod, request, cap)
+                                emitted = True
+                            yield chunk
+                        else:
+                            if isinstance(chunk, str) and '"x_monitor":' in chunk:
+                                emitted = True
+                            yield chunk
+                    if not emitted and cap["x_monitor"] is not None:
+                        yield _make_xmonitor_sse_chunk(proto_mod, request, cap)
+                finally:
+                    _XMONITOR_STREAM_CAPTURE.reset(token)
+
+            ServingChat._generate_chat_stream = _wrapped_generate_chat_stream
 
         ServingChat._xmonitor_chat_wrapped = True
 
