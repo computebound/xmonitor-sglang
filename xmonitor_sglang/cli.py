@@ -29,7 +29,10 @@ def _find_sglang_root(explicit: str | None = None) -> Path:
 
 
 def _load_patcher():
-    from sglang_plugin import install_xmonitor_sglang as patcher
+    plugin_root = Path(__file__).resolve().parents[2]
+    if str(plugin_root) not in sys.path:
+        sys.path.insert(0, str(plugin_root))
+    import install_xmonitor_sglang as patcher
     return patcher
 
 
