@@ -30,6 +30,8 @@ _XMONITOR_ARG_DEFAULTS: Dict[str, Any] = {
     "xmonitor_checkpoint": None,
     "xmonitor_method": "auto",
     "xmonitor_layers": None,
+    "xmonitor_stream_interval": 0,
+    "xmonitor_abort_probe": None,
 }
 
 _XMONITOR_ARG_TYPES: Dict[str, Any] = {
@@ -37,6 +39,8 @@ _XMONITOR_ARG_TYPES: Dict[str, Any] = {
     "xmonitor_checkpoint": Optional[str],
     "xmonitor_method": str,
     "xmonitor_layers": Optional[str],
+    "xmonitor_stream_interval": int,
+    "xmonitor_abort_probe": Optional[str],
 }
 
 
@@ -143,6 +147,20 @@ def _patch_server_args(ServerArgs: Any) -> None:
                 default=_XMONITOR_ARG_DEFAULTS["xmonitor_layers"],
                 help="Comma-separated layer indices to tap (e.g. 32,40,47,55).",
             )
+        if "--xmonitor-stream-interval" not in existing:
+            parser.add_argument(
+                "--xmonitor-stream-interval",
+                type=int,
+                default=_XMONITOR_ARG_DEFAULTS["xmonitor_stream_interval"],
+                help="Emit live mid-generation x_monitor SSE updates every N decode tokens (0 = final only).",
+            )
+        if "--xmonitor-abort-probe" not in existing:
+            parser.add_argument(
+                "--xmonitor-abort-probe",
+                type=str,
+                default=_XMONITOR_ARG_DEFAULTS["xmonitor_abort_probe"],
+                help="Optional probe name that triggers abort_triggered flag when crossing tau_alert.",
+            )
 
     ServerArgs.add_cli_args = _wrapped_add_cli
 
@@ -165,6 +183,8 @@ def _patch_server_args(ServerArgs: Any) -> None:
             obj.xmonitor_checkpoint = getattr(args, "xmonitor_checkpoint", None)
             obj.xmonitor_method = getattr(args, "xmonitor_method", "auto")
             obj.xmonitor_layers = getattr(args, "xmonitor_layers", None)
+            obj.xmonitor_stream_interval = int(getattr(args, "xmonitor_stream_interval", 0) or 0)
+            obj.xmonitor_abort_probe = getattr(args, "xmonitor_abort_probe", None)
             return obj
 
         ServerArgs.from_cli_args = _wrapped_from_cli
@@ -227,10 +247,14 @@ def _wrap_generate_request_cls(tm_cls: Any) -> None:
             if cap is not None and isinstance(content, dict):
                 mi = content.get("meta_info")
                 if isinstance(mi, dict):
-                    if mi.get("x_monitor") is not None:
-                        cap["x_monitor"] = mi["x_monitor"]
                     if mi.get("id") is not None:
                         cap["id"] = mi["id"]
+                    xm = mi.get("x_monitor")
+                    if xm is not None:
+                        if isinstance(xm, dict) and xm.get("event_type") == "stream_update":
+                            cap.setdefault("pending", []).append(xm)
+                        else:
+                            cap["x_monitor"] = xm
             yield content
 
     tm_cls.generate_request = _wrapped_generate_request
@@ -255,14 +279,15 @@ def _attach_xmonitor_to_non_stream_response(resp: Any, ret: Any) -> Any:
     return resp
 
 
-def _make_xmonitor_sse_chunk(proto_mod: Any, request: Any, cap: Dict[str, Any]) -> str:
+def _make_xmonitor_sse_chunk(proto_mod: Any, request: Any, cap: Dict[str, Any], payload: Optional[Dict[str, Any]] = None) -> str:
     chunk_cls = proto_mod.ChatCompletionStreamResponse
+    xm_payload = payload if payload is not None else cap["x_monitor"]
     xm_chunk = chunk_cls(
         id=cap.get("id") or f"chatcmpl-xmonitor-{int(time.time())}",
         created=int(time.time()),
         choices=[],
         model=getattr(request, "model", ""),
-        x_monitor=cap["x_monitor"],
+        x_monitor=xm_payload,
     )
     return f"data: {xm_chunk.model_dump_json()}\n\n"
 
@@ -353,14 +378,24 @@ def apply_runtime_plugin() -> bool:
                 if not getattr(self.server_args, "enable_xmonitor", False):
                     return _orig_stream_out(self, reqs, *args, **kwargs)
 
+                rt = getattr(getattr(self, "tp_worker", None), "model_runner", None)
+                rt = getattr(rt, "xmonitor_runtime", None) if rt is not None else None
                 injected: list[tuple[Any, bool]] = []
                 for req in reqs:
                     had_dict = req.customized_info is not None
                     if not had_dict:
                         req.customized_info = {}
-                    req.customized_info["x_monitor"] = _XMonitorSliceCarrier(
-                        getattr(req, "x_monitor", None)
-                    )
+                    payload = getattr(req, "x_monitor", None)
+                    # Emit live mid-generation streaming update for active unfinished requests!
+                    fin_fn = getattr(req, "finished", None)
+                    is_fin = bool(fin_fn()) if callable(fin_fn) else False
+                    if payload is None and rt is not None and (not is_fin) and hasattr(rt, "should_emit_stream_update"):
+                        if rt.should_emit_stream_update(getattr(req, "req_pool_idx", None)):
+                            payload = rt.snapshot_request(
+                                getattr(req, "req_pool_idx", None),
+                                session_id=getattr(req, "rid", ""),
+                            )
+                    req.customized_info["x_monitor"] = _XMonitorSliceCarrier(payload)
                     injected.append((req, had_dict))
                 try:
                     return _orig_stream_out(self, reqs, *args, **kwargs)
@@ -408,21 +443,27 @@ def apply_runtime_plugin() -> bool:
                 if tm is not None:
                     _wrap_generate_request_cls(type(tm))
 
-                cap: Dict[str, Any] = {"x_monitor": None, "id": None}
+                cap: Dict[str, Any] = {"x_monitor": None, "id": None, "pending": []}
                 token = _XMONITOR_STREAM_CAPTURE.set(cap)
-                emitted = False
+                emitted_final = False
                 try:
                     async for chunk in _orig_gen_stream(self, adapted_request, request, raw_request):
+                        # Drain any live mid-generation streaming x_monitor updates immediately
+                        pending = cap.get("pending")
+                        if pending:
+                            while pending:
+                                upd = pending.pop(0)
+                                yield _make_xmonitor_sse_chunk(proto_mod, request, cap, payload=upd)
                         if isinstance(chunk, str) and chunk.strip() == "data: [DONE]":
-                            if not emitted and cap["x_monitor"] is not None:
+                            if not emitted_final and cap["x_monitor"] is not None:
                                 yield _make_xmonitor_sse_chunk(proto_mod, request, cap)
-                                emitted = True
+                                emitted_final = True
                             yield chunk
                         else:
-                            if isinstance(chunk, str) and '"x_monitor":' in chunk:
-                                emitted = True
+                            if isinstance(chunk, str) and '"x_monitor":' in chunk and '"stream_update"' not in chunk:
+                                emitted_final = True
                             yield chunk
-                    if not emitted and cap["x_monitor"] is not None:
+                    if not emitted_final and cap["x_monitor"] is not None:
                         yield _make_xmonitor_sse_chunk(proto_mod, request, cap)
                 finally:
                     _XMONITOR_STREAM_CAPTURE.reset(token)

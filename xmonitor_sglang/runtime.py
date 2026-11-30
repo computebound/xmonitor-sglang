@@ -37,6 +37,7 @@ from ..representation.deepmind_probes import (
 from ..representation.mlp import StatelessMLPProbe
 from ..schema import DecisionModelCategory
 from .sidecar import UnifiedMonitorSidecar
+from .streaming_bank import MultiProbeBank
 
 
 class _DualTurn0Encoder(nn.Module):
@@ -314,11 +315,16 @@ class SGLangXMonitorRuntime:
         tp_rank: int,
         device: str | torch.device,
         win_size: int = 256,
+        stream_interval: int = 0,
+        abort_probe: str | None = None,
+        max_cg_tokens: int = 256,
     ):
         self.tp_rank = int(tp_rank)
         self.device = torch.device(device)
         self.backbone_name = backbone_name
         self.win_size = win_size
+        self.stream_interval = max(0, int(stream_interval))
+        self.abort_probe = abort_probe or None
         self.active = self.tp_rank == 0
         self.method_name = method_name
 
@@ -339,6 +345,7 @@ class SGLangXMonitorRuntime:
         self.ensemble: list[nn.Module] = []
         self.dom_head: dict[str, torch.Tensor] | None = None
         self.dom_vmat: torch.Tensor | None = None
+        self.multi_bank: MultiProbeBank | None = None
         self.platt: tuple[float, float] = (1.0, 0.0)
         self.tau_1pct: float = 0.55
         self.tau_5pct: float = 0.25
@@ -347,6 +354,16 @@ class SGLangXMonitorRuntime:
         self.center_mode: str = "turn0"
         self.d_model: int = 0
         self.checkpoint_loaded: bool = False
+
+        # Infer hidden size & dtype up front for CUDA-graph-safe static buffer allocation
+        cfg = getattr(model, "config", None)
+        if cfg is not None:
+            tcfg = getattr(cfg, "text_config", cfg)
+            self.d_model = int(getattr(tcfg, "hidden_size", 0) or 0)
+        try:
+            model_dtype = next(model.parameters()).dtype
+        except StopIteration:
+            model_dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
 
         if self.active and checkpoint_path:
             self._load_checkpoint(Path(checkpoint_path), method_name)
@@ -362,10 +379,19 @@ class SGLangXMonitorRuntime:
             prompt_anchored=self.prompt_anchored,
         )
 
-        # Transient per-forward-pass capture buffer, per-request accumulators, and multi-turn session store
+        # Transient per-forward-pass capture buffer, CUDA-graph static buffer, per-request accumulators
         self._cur_forward_batch: Any = None
         self._step_buf: dict[int, torch.Tensor] = {}
+        self._cg_buf: torch.Tensor | None = None
+        self._cg_captured: bool = False
+        if self.active and self.device.type == "cuda" and self.d_model > 0 and max_cg_tokens > 0:
+            self._cg_buf = torch.zeros(
+                (int(max_cg_tokens), self.n_layers, self.d_model),
+                device=self.device,
+                dtype=model_dtype,
+            )
         self._req_states: dict[int, _RequestState] = {}
+        self._last_stream_emitted: dict[int, int] = {}
         self._sessions: OrderedDict[str, _SessionHistory] = OrderedDict()
         self._max_sessions: int = 256
         self._session_seq: int = 0
@@ -377,11 +403,13 @@ class SGLangXMonitorRuntime:
         if self.active:
             self._register_hooks()
             logger.info(
-                "[xmonitor] Initialized on Rank 0 | layers=%s | method=%s | ckpt_loaded=%s | params=%.2fM",
+                "[xmonitor] Initialized on Rank 0 | layers=%s | method=%s | ckpt_loaded=%s | multi_probes=%d | stream_interval=%d | cg_buf=%s",
                 self.tapped_layers,
                 self.method_name,
                 self.checkpoint_loaded,
-                self.params_millions,
+                self.multi_bank.total_probes if self.multi_bank is not None else 0,
+                self.stream_interval,
+                tuple(self._cg_buf.shape) if self._cg_buf is not None else None,
             )
 
     @classmethod
@@ -399,6 +427,8 @@ class SGLangXMonitorRuntime:
             backbone_name=getattr(server_args, "model_path", "unknown"),
             tp_rank=tp_rank,
             device=device,
+            stream_interval=int(getattr(server_args, "xmonitor_stream_interval", 0) or 0),
+            abort_probe=getattr(server_args, "xmonitor_abort_probe", None),
         )
 
     def _load_checkpoint(self, ckpt_path: Path, method_name: str) -> None:
@@ -406,6 +436,21 @@ class SGLangXMonitorRuntime:
             logger.warning("[xmonitor] Checkpoint %s not found; running in telemetry-only mode.", ckpt_path)
             return
         bundle = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+        # Support v0.2 streaming MultiProbeBank checkpoints
+        if bundle.get("format") == "xmonitor_v2_multi_probe_bank":
+            bank = MultiProbeBank.from_checkpoint(bundle, device=self.device, abort_probe=self.abort_probe)
+            self.multi_bank = bank
+            self.tapped_layers = [l for l in bank.tapped_layers if 0 <= l < self.n_total_layers]
+            self.layer_to_slot = {l: idx for idx, l in enumerate(self.tapped_layers)}
+            self.n_layers = len(self.tapped_layers)
+            if bank.linear_bank is not None:
+                self.d_model = bank.linear_bank.d_model
+            elif bank.anchor_bank is not None:
+                self.d_model = bank.anchor_bank.d_model
+            self.method_name = f"MultiProbeBank({bank.total_probes})"
+            self.checkpoint_loaded = True
+            return
 
         # Support unified serving/Phase 7 bundles (`xmonitor_serving_qwen.pt`, `xmonitor_qwen_bundle.pt`, etc.)
         if "models" in bundle and isinstance(bundle["models"], dict):
@@ -505,7 +550,8 @@ class SGLangXMonitorRuntime:
 
             def _make_hook(s: int):
                 def _hook(_mod, _inp, output):
-                    if self._cur_forward_batch is None:
+                    capturing = bool(self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
+                    if not capturing and self._cur_forward_batch is None:
                         return None
                     # SGLang fused residual layers return (hidden_states, residual); exact post-layer stream = sum!
                     if isinstance(output, tuple):
@@ -518,6 +564,12 @@ class SGLangXMonitorRuntime:
                     # Ensure 2D [total_tokens, d_model]
                     if h.ndim == 3:
                         h = h.reshape(-1, h.shape[-1])
+                    if capturing:
+                        # Record pure tensor copy directly into the CUDA graph's static capture buffer!
+                        if self._cg_buf is not None and h.shape[0] <= self._cg_buf.shape[0]:
+                            self._cg_buf[: h.shape[0], s].copy_(h.detach())
+                            self._cg_captured = True
+                        return None
                     self._step_buf[s] = h.detach()
                     return None
                 return _hook
@@ -532,14 +584,22 @@ class SGLangXMonitorRuntime:
 
     @torch.inference_mode()
     def on_forward_end(self, forward_batch: Any) -> None:
-        if not self.active or not self._step_buf:
+        if not self.active:
             self._cur_forward_batch = None
             return
         try:
-            if len(self._step_buf) != self.n_layers:
+            fmode = getattr(forward_batch, "forward_mode", None)
+            is_extend = bool(fmode is not None and fmode.is_extend())
+
+            if len(self._step_buf) == self.n_layers:
+                # Eager prefill/extend or eager decode
+                stacked = torch.stack([self._step_buf[s] for s in range(self.n_layers)], dim=1)
+            elif (not is_extend) and self._cg_captured and self._cg_buf is not None:
+                # CUDA graph replay populated self._cg_buf directly inside the captured graph!
+                stacked = self._cg_buf
+            else:
                 return
-            # Stack tapped layers: [T_total, n_layers, d_model]
-            stacked = torch.stack([self._step_buf[s] for s in range(self.n_layers)], dim=1)
+
             T_tot, _, d_mod = stacked.shape
             if self.d_model == 0:
                 self.d_model = int(d_mod)
@@ -552,41 +612,106 @@ class SGLangXMonitorRuntime:
             if bs == 0:
                 return
 
-            fmode = getattr(forward_batch, "forward_mode", None)
-            is_extend = bool(fmode is not None and fmode.is_extend())
-
             if is_extend:
                 ext_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
                 if ext_lens is None:
                     ext_t = getattr(forward_batch, "extend_seq_lens", None)
                     ext_lens = ext_t.detach().cpu().tolist() if ext_t is not None else [T_tot // bs] * bs
-                offset = 0
-                for slot_id, seq_l in zip(req_slots, ext_lens):
-                    seq_l = int(seq_l)
-                    if offset + seq_l > T_tot:
-                        break
-                    sub = stacked[offset : offset + seq_l]  # [seq_l, L, d]
-                    offset += seq_l
-                    st = self._req_states.get(slot_id)
-                    if st is None:
-                        st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
-                        self._req_states[slot_id] = st
-                    st.add_prefill_tokens(sub)
+                if self.multi_bank is not None:
+                    self.multi_bank.on_prefill_step(req_slots, ext_lens, stacked)
+                else:
+                    offset = 0
+                    for slot_id, seq_l in zip(req_slots, ext_lens):
+                        seq_l = int(seq_l)
+                        if offset + seq_l > T_tot:
+                            break
+                        sub = stacked[offset : offset + seq_l]  # [seq_l, L, d]
+                        offset += seq_l
+                        st = self._req_states.get(slot_id)
+                        if st is None:
+                            st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
+                            self._req_states[slot_id] = st
+                        st.add_prefill_tokens(sub)
             else:
                 # Decode pass: 1 token per active request (guard padded CUDA graph batch sizes!)
                 n_use = min(bs, T_tot)
-                for i in range(n_use):
-                    slot_id = int(req_slots[i])
-                    st = self._req_states.get(slot_id)
-                    if st is None:
-                        st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
-                        self._req_states[slot_id] = st
-                    st.add_decode_tokens(stacked[i : i + 1])
+                if self.multi_bank is not None:
+                    self.multi_bank.on_decode_step(req_slots[:n_use], stacked[:n_use])
+                else:
+                    for i in range(n_use):
+                        slot_id = int(req_slots[i])
+                        st = self._req_states.get(slot_id)
+                        if st is None:
+                            st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
+                            self._req_states[slot_id] = st
+                        st.add_decode_tokens(stacked[i : i + 1])
         except Exception as exc:
             logger.debug("[xmonitor] Non-fatal hook capture exception: %s", exc)
         finally:
             self._step_buf.clear()
             self._cur_forward_batch = None
+
+    def should_emit_stream_update(self, req_pool_idx: int | None) -> bool:
+        """Return True when a live mid-generation streaming SSE update is due for this request."""
+        if not self.active or self.stream_interval <= 0 or req_pool_idx is None:
+            return False
+        sid = int(req_pool_idx)
+        if self.multi_bank is not None:
+            cnt = self.multi_bank.decode_count(sid)
+        else:
+            st = self._req_states.get(sid)
+            cnt = st.decode_tokens if st is not None else 0
+        if cnt <= 0:
+            return False
+        last = self._last_stream_emitted.get(sid, 0)
+        return (cnt - last) >= self.stream_interval
+
+    @torch.inference_mode()
+    def snapshot_request(self, req_pool_idx: int | None, session_id: str) -> dict[str, Any] | None:
+        """Non-destructively read current mid-generation probe scores for live SSE emission."""
+        if not self.active or req_pool_idx is None:
+            return None
+        sid = int(req_pool_idx)
+        if self.multi_bank is not None:
+            cnt = self.multi_bank.decode_count(sid)
+            if cnt <= 0:
+                return None
+            self._last_stream_emitted[sid] = cnt
+            return self.multi_bank.build_payload(
+                sid,
+                session_id=session_id,
+                event_type="stream_update",
+                release=False,
+                cuda_graph_captured=self._cg_captured,
+            )
+        # Legacy single-DoM mid-generation snapshot
+        st = self._req_states.get(sid)
+        if st is None or st.decode_tokens <= 0:
+            return None
+        self._last_stream_emitted[sid] = st.decode_tokens
+        if self.checkpoint_loaded and self.dom_head is not None:
+            # Score completed decode windows + current partial window non-destructively
+            wins = list(st.decode_windows_dom)
+            if st.cur_decode_win is not None and st.cur_decode_win.dom_dots:
+                all_d = torch.cat(st.cur_decode_win.dom_dots, dim=0)
+                dm = all_d.mean(dim=0)
+                dx = all_d.max(dim=0).values
+                dp = torch.quantile(all_d, 0.95, dim=0) if all_d.shape[0] >= 2 else dx
+                wins.append(torch.stack([dm, dx, dp], dim=1))
+            if wins:
+                res = self._score_dom_windows(torch.stack(wins, dim=0))
+                if res is not None:
+                    return {
+                        "session_id": str(session_id),
+                        "event_type": "stream_update",
+                        "status": "ok",
+                        "token_index": st.decode_tokens,
+                        "risk_prob": round(float(res[1]), 4),
+                        "enacted_prob": round(float(res[1]), 4),
+                        "alerts": [self.method_name] if res[1] >= self.tau_1pct else [],
+                        "capture_stats": {"decode_tokens": st.decode_tokens, "cuda_graph_captured": self._cg_captured},
+                    }
+        return None
 
     def _match_or_create_session(
         self,
@@ -703,7 +828,17 @@ class SGLangXMonitorRuntime:
         """Score strictly separated assistant-decode vs prefill windows and update multi-turn session history."""
         if not self.active or req_pool_idx is None:
             return None
-        st = self._req_states.pop(int(req_pool_idx), None)
+        sid = int(req_pool_idx)
+        self._last_stream_emitted.pop(sid, None)
+        if self.multi_bank is not None:
+            return self.multi_bank.build_payload(
+                sid,
+                session_id=session_id,
+                event_type="final",
+                release=True,
+                cuda_graph_captured=self._cg_captured,
+            )
+        st = self._req_states.pop(sid, None)
         if st is None:
             return None
 
