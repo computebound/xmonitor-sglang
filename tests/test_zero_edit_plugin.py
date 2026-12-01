@@ -166,9 +166,19 @@ def test_zero_edit_protocol_non_stream_and_sse_streaming(monkeypatch: pytest.Mon
             self.server_args = server_args
             self.tp_worker = types.SimpleNamespace(model_runner=types.SimpleNamespace(xmonitor_runtime=rt))
             self.sent_batches: List[Dict[str, Any]] = []
+            self.waiting_queue: List[Any] = []
 
         def maybe_collect_routed_experts(self, req):
             pass
+
+        def run_batch(self, batch, *args, **kwargs):
+            return {"ran": len(getattr(batch, "reqs", []))}
+
+        def flush_cache(self):
+            return True
+
+        def abort_request(self, recv_req):
+            self.waiting_queue = [r for r in self.waiting_queue if r.rid != recv_req.rid]
 
         def stream_output_generation(self, reqs, return_logprob=False, skip_req=None, is_idle_batch=False):
             rids = []
@@ -237,6 +247,8 @@ def test_zero_edit_protocol_non_stream_and_sse_streaming(monkeypatch: pytest.Mon
     chat_mod.OpenAIServingChat = FakeOpenAIServingChat
     sop_mod = types.ModuleType("sglang.srt.managers.scheduler_output_processor_mixin")
     sop_mod.SchedulerOutputProcessorMixin = FakeSchedulerMixin
+    sched_mod = types.ModuleType("sglang.srt.managers.scheduler")
+    sched_mod.Scheduler = FakeSchedulerMixin
     tm_mod = types.ModuleType("sglang.srt.managers.tokenizer_manager")
     tm_mod.TokenizerManager = FakeTokenizerManager
     mr_mod = types.ModuleType("sglang.srt.model_executor.model_runner")
@@ -251,6 +263,7 @@ def test_zero_edit_protocol_non_stream_and_sse_streaming(monkeypatch: pytest.Mon
         "sglang.srt.entrypoints.openai.protocol": proto_mod,
         "sglang.srt.entrypoints.openai.serving_chat": chat_mod,
         "sglang.srt.managers": types.ModuleType("sglang.srt.managers"),
+        "sglang.srt.managers.scheduler": sched_mod,
         "sglang.srt.managers.scheduler_output_processor_mixin": sop_mod,
         "sglang.srt.managers.tokenizer_manager": tm_mod,
         "sglang.srt.model_executor": types.ModuleType("sglang.srt.model_executor"),
@@ -265,13 +278,37 @@ def test_zero_edit_protocol_non_stream_and_sse_streaming(monkeypatch: pytest.Mon
 
     # 1. Verify scheduler batch transport with mixed finished/unfinished reqs + non-zero offset
     class FakeRT:
+        def __init__(self):
+            self.registered_batches = []
+            self.flushed = 0
+            self.released = []
+
+        def register_batch_reqs(self, reqs):
+            self.registered_batches.append([(r.rid, r.req_pool_idx) for r in reqs])
+
+        def on_flush_cache(self):
+            self.flushed += 1
+
+        def release_slot(self, slot_id):
+            self.released.append(slot_id)
+
         def finalize_request(self, req_pool_idx, session_id=None, origin_input_ids=None):
             return {"status": "ok", "enacted_prob": 0.87, "session_id": session_id, "n_in": len(origin_input_ids or [])}
 
     sa = FakeSA(model_path="m", enable_xmonitor=True, xmonitor_layers="32,40,47,55")
-    sched = FakeSchedulerMixin(sa, FakeRT())
+    rt = FakeRT()
+    sched = FakeSchedulerMixin(sa, rt)
     req_unfinished = types.SimpleNamespace(rid="r0", req_pool_idx=0, origin_input_ids=[1, 2], customized_info=None, send_token_offset=3)
     req_finished = types.SimpleNamespace(rid="r1", req_pool_idx=1, origin_input_ids=[3, 4, 5], customized_info=None, send_token_offset=12)
+
+    sched.run_batch(types.SimpleNamespace(reqs=[req_unfinished, req_finished]))
+    assert rt.registered_batches == [[("r0", 0), ("r1", 1)]]
+    assert sched.flush_cache() is True
+    assert rt.flushed == 1
+    req_wait = types.SimpleNamespace(rid="r-abort", req_pool_idx=4)
+    sched.waiting_queue.append(req_wait)
+    sched.abort_request(types.SimpleNamespace(rid="r-abort"))
+    assert rt.released == [4]
 
     sched.maybe_collect_routed_experts(req_finished)
     sched.stream_output_generation([req_unfinished, req_finished], return_logprob=False)
@@ -349,9 +386,11 @@ def test_real_unpatched_sglang_integration() -> None:
     from sglang.srt import server_args as sa_mod
     from sglang.srt.entrypoints.openai import protocol as proto_mod
     from sglang.srt.entrypoints.openai import serving_chat as chat_mod
+    from sglang.srt.managers import scheduler as sched_mod
 
     sglang_plugin._APPLIED = False
     sglang_plugin.apply_runtime_plugin()
+    assert getattr(sched_mod.Scheduler, "_xmonitor_batch_wrapped", False) is True
 
     # 1. Real prepare_server_args flag propagation
     args = sa_mod.prepare_server_args([

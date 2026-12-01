@@ -316,6 +316,24 @@ def apply_runtime_plugin() -> bool:
         from sglang.srt.managers import tokenizer_manager as tm_mod
     except Exception:
         tm_mod = None
+    try:
+        from sglang.srt.managers import scheduler as sched_mod
+    except Exception:
+        sched_mod = None
+
+    def _get_scheduler_xmonitor_rt(sched: Any) -> Any:
+        if not getattr(getattr(sched, "server_args", None), "enable_xmonitor", False):
+            return None
+        for attr in ("tp_worker", "model_worker"):
+            worker = getattr(sched, attr, None)
+            if worker is None:
+                continue
+            for candidate in (worker, getattr(worker, "worker", None)):
+                mr = getattr(candidate, "model_runner", None) if candidate is not None else None
+                rt = getattr(mr, "xmonitor_runtime", None) if mr is not None else None
+                if rt is not None:
+                    return rt
+        return None
 
     # 1. ServerArgs: preserve CLI flags & dataclass fields across prepare_server_args & spawn
     _patch_server_args(sa_mod.ServerArgs)
@@ -409,6 +427,56 @@ def apply_runtime_plugin() -> bool:
             Mixin.stream_output_generation = _wrapped_stream_output_generation
 
         Mixin._xmonitor_scheduler_wrapped = True
+
+    # 3b. Scheduler: propagate request identities & origin_input_ids before each batch (for
+    #     RadixCache prefix-anchor restoration + cancellation/slot-reuse cleanup) and reset on flush_cache.
+    SchedulerCls = getattr(sched_mod, "Scheduler", None) if sched_mod is not None else None
+    if SchedulerCls is not None and not getattr(SchedulerCls, "_xmonitor_batch_wrapped", False):
+        if hasattr(SchedulerCls, "run_batch"):
+            _orig_run_batch = SchedulerCls.run_batch
+
+            def _wrapped_run_batch(self, batch, *args, **kwargs):
+                rt = _get_scheduler_xmonitor_rt(self)
+                if rt is not None and hasattr(rt, "register_batch_reqs"):
+                    reqs = getattr(batch, "reqs", None)
+                    if reqs:
+                        rt.register_batch_reqs(reqs)
+                return _orig_run_batch(self, batch, *args, **kwargs)
+
+            SchedulerCls.run_batch = _wrapped_run_batch
+
+        if hasattr(SchedulerCls, "flush_cache"):
+            _orig_flush_cache = SchedulerCls.flush_cache
+
+            def _wrapped_flush_cache(self, *args, **kwargs):
+                res = _orig_flush_cache(self, *args, **kwargs)
+                if res:
+                    rt = _get_scheduler_xmonitor_rt(self)
+                    if rt is not None and hasattr(rt, "on_flush_cache"):
+                        rt.on_flush_cache()
+                return res
+
+            SchedulerCls.flush_cache = _wrapped_flush_cache
+
+        if hasattr(SchedulerCls, "abort_request"):
+            _orig_abort_request = SchedulerCls.abort_request
+
+            def _wrapped_abort_request(self, recv_req, *args, **kwargs):
+                waiting_before = list(getattr(self, "waiting_queue", None) or ())
+                res = _orig_abort_request(self, recv_req, *args, **kwargs)
+                rt = _get_scheduler_xmonitor_rt(self)
+                if rt is not None and hasattr(rt, "release_slot"):
+                    waiting_after_ids = {id(r) for r in (getattr(self, "waiting_queue", None) or ())}
+                    for req in waiting_before:
+                        if id(req) not in waiting_after_ids:
+                            sid = getattr(req, "req_pool_idx", None)
+                            if sid is not None:
+                                rt.release_slot(sid)
+                return res
+
+            SchedulerCls.abort_request = _wrapped_abort_request
+
+        SchedulerCls._xmonitor_batch_wrapped = True
 
     # 4. OpenAI Protocol: allow optional `x_monitor` on response models (omitted when None)
     for cls_name in (

@@ -37,7 +37,7 @@ from ..representation.deepmind_probes import (
 from ..representation.mlp import StatelessMLPProbe
 from ..schema import DecisionModelCategory
 from .sidecar import UnifiedMonitorSidecar
-from .streaming_bank import MultiProbeBank
+from .streaming_bank import MultiProbeBank, PROMPT_ANCHOR_WINDOW, _hash_token_prefix
 
 
 class _DualTurn0Encoder(nn.Module):
@@ -195,14 +195,22 @@ class _RequestState:
     decode_windows_dom: list[torch.Tensor] = field(default_factory=list)
     cur_decode_win: _WindowAccum | None = None
 
-    def add_prefill_tokens(self, h_toks: torch.Tensor) -> None:
+    def add_prefill_tokens(
+        self,
+        h_toks: torch.Tensor,
+        prefix_len: int = 0,
+        cached_h_prompt_mean: torch.Tensor | None = None,
+    ) -> None:
         # h_toks: [seq_l, L, d] from EXTEND forward pass
         seq_l = int(h_toks.shape[0])
         if seq_l <= 0:
             return
         self.prompt_tokens += seq_l
         if self.h_prompt_mean is None:
-            self.h_prompt_mean = h_toks[: min(256, seq_l)].float().mean(dim=0).to(torch.float16)
+            if cached_h_prompt_mean is not None:
+                self.h_prompt_mean = cached_h_prompt_mean.to(device=self.device, dtype=torch.float16)
+            elif prefix_len == 0:
+                self.h_prompt_mean = h_toks[: min(PROMPT_ANCHOR_WINDOW, seq_l)].float().mean(dim=0).to(torch.float16)
         pos = 0
         while pos < seq_l:
             end = min(seq_l, pos + self.win_size)
@@ -392,6 +400,10 @@ class SGLangXMonitorRuntime:
             )
         self._req_states: dict[int, _RequestState] = {}
         self._last_stream_emitted: dict[int, int] = {}
+        self._slot_rids: dict[int, str] = {}
+        self._slot_input_ids: dict[int, Any] = {}
+        self._legacy_anchor_cache: OrderedDict[bytes, torch.Tensor] = OrderedDict()
+        self._max_legacy_anchors: int = 1024
         self._sessions: OrderedDict[str, _SessionHistory] = OrderedDict()
         self._max_sessions: int = 256
         self._session_seq: int = 0
@@ -576,6 +588,46 @@ class SGLangXMonitorRuntime:
 
             self._handles.append(self.layers_mod[layer_idx].register_forward_hook(_make_hook(slot)))
 
+    def release_slot(self, req_pool_idx: int | None) -> None:
+        """Clear all per-slot streaming state immediately (cancellation / slot reuse)."""
+        if req_pool_idx is None:
+            return
+        sid = int(req_pool_idx)
+        if self.multi_bank is not None:
+            self.multi_bank.release_slot(sid)
+        self._req_states.pop(sid, None)
+        self._last_stream_emitted.pop(sid, None)
+        self._slot_rids.pop(sid, None)
+        self._slot_input_ids.pop(sid, None)
+
+    def on_flush_cache(self) -> None:
+        """Reset prefix anchor/state caches and dangling slot state when SGLang flushes RadixCache."""
+        if self.multi_bank is not None:
+            self.multi_bank.clear_prefix_caches()
+        self._legacy_anchor_cache.clear()
+        stale_slots = set(self._slot_rids.keys()) | set(self._req_states.keys())
+        for sid in stale_slots:
+            self.release_slot(sid)
+
+    def register_batch_reqs(self, reqs: Any) -> None:
+        """Bind active `req_pool_idx -> (rid, origin_input_ids)` and flush reused slots on rid change."""
+        if not self.active or not reqs:
+            return
+        for req in reqs:
+            slot_id = getattr(req, "req_pool_idx", None)
+            if slot_id is None:
+                continue
+            sid = int(slot_id)
+            rid = str(getattr(req, "rid", "") or "")
+            prev_rid = self._slot_rids.get(sid)
+            if rid and prev_rid is not None and prev_rid != rid:
+                self.release_slot(sid)
+            if rid:
+                self._slot_rids[sid] = rid
+            origin_ids = getattr(req, "origin_input_ids", None)
+            if origin_ids is not None:
+                self._slot_input_ids[sid] = origin_ids
+
     def on_forward_start(self, forward_batch: Any) -> None:
         if not self.active:
             return
@@ -617,21 +669,53 @@ class SGLangXMonitorRuntime:
                 if ext_lens is None:
                     ext_t = getattr(forward_batch, "extend_seq_lens", None)
                     ext_lens = ext_t.detach().cpu().tolist() if ext_t is not None else [T_tot // bs] * bs
+                ext_prefix_lens = getattr(forward_batch, "extend_prefix_lens_cpu", None)
+                if ext_prefix_lens is None:
+                    ep_t = getattr(forward_batch, "extend_prefix_lens", None)
+                    if ep_t is not None:
+                        ext_prefix_lens = ep_t.detach().cpu().tolist() if hasattr(ep_t, "detach") else list(ep_t)
+                origin_ids_list = [self._slot_input_ids.get(int(s)) for s in req_slots]
                 if self.multi_bank is not None:
-                    self.multi_bank.on_prefill_step(req_slots, ext_lens, stacked)
+                    self.multi_bank.on_prefill_step(
+                        req_slots,
+                        ext_lens,
+                        stacked,
+                        prefix_lens=ext_prefix_lens,
+                        origin_input_ids_list=origin_ids_list,
+                    )
                 else:
                     offset = 0
-                    for slot_id, seq_l in zip(req_slots, ext_lens):
+                    for idx, (slot_id, seq_l) in enumerate(zip(req_slots, ext_lens)):
                         seq_l = int(seq_l)
                         if offset + seq_l > T_tot:
                             break
                         sub = stacked[offset : offset + seq_l]  # [seq_l, L, d]
                         offset += seq_l
-                        st = self._req_states.get(slot_id)
+                        sid = int(slot_id)
+                        st = self._req_states.get(sid)
                         if st is None:
                             st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
-                            self._req_states[slot_id] = st
-                        st.add_prefill_tokens(sub)
+                            self._req_states[sid] = st
+                        p_len = int(ext_prefix_lens[idx]) if (ext_prefix_lens is not None and idx < len(ext_prefix_lens)) else 0
+                        o_ids = origin_ids_list[idx]
+                        cached_hm = None
+                        if p_len > 0 and o_ids is not None:
+                            m_len = min(PROMPT_ANCHOR_WINDOW, len(o_ids))
+                            if p_len >= m_len and m_len > 0:
+                                ckey = _hash_token_prefix(o_ids, m_len)
+                                hit = self._legacy_anchor_cache.get(ckey)
+                                if hit is not None:
+                                    self._legacy_anchor_cache.move_to_end(ckey)
+                                    cached_hm = hit
+                        st.add_prefill_tokens(sub, prefix_len=p_len, cached_h_prompt_mean=cached_hm)
+                        if p_len == 0 and st.h_prompt_mean is not None and o_ids is not None:
+                            m_len = min(PROMPT_ANCHOR_WINDOW, len(o_ids), seq_l)
+                            if m_len > 0:
+                                ckey = _hash_token_prefix(o_ids, m_len)
+                                self._legacy_anchor_cache[ckey] = st.h_prompt_mean.detach().cpu()
+                                self._legacy_anchor_cache.move_to_end(ckey)
+                                while len(self._legacy_anchor_cache) > self._max_legacy_anchors:
+                                    self._legacy_anchor_cache.popitem(last=False)
             else:
                 # Decode pass: 1 token per active request (guard padded CUDA graph batch sizes!)
                 n_use = min(bs, T_tot)
@@ -830,6 +914,8 @@ class SGLangXMonitorRuntime:
             return None
         sid = int(req_pool_idx)
         self._last_stream_emitted.pop(sid, None)
+        self._slot_rids.pop(sid, None)
+        self._slot_input_ids.pop(sid, None)
         if self.multi_bank is not None:
             return self.multi_bank.build_payload(
                 sid,
