@@ -37,6 +37,7 @@ from ._legacy.representation.deepmind_probes import (
 from ._legacy.representation.mlp import StatelessMLPProbe
 from ._legacy.schema import DecisionModelCategory
 from ._legacy.sidecar import UnifiedMonitorSidecar
+from xmonitor.monitor import CUSTOM_MONITOR_FORMAT, is_custom_monitor_spec, load_monitor
 from xmonitor.streaming_bank import MultiProbeBank, PROMPT_ANCHOR_WINDOW, _hash_token_prefix
 
 
@@ -374,7 +375,10 @@ class SGLangXMonitorRuntime:
             model_dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
 
         if self.active and checkpoint_path:
-            self._load_checkpoint(Path(checkpoint_path), method_name)
+            if is_custom_monitor_spec(checkpoint_path):
+                self._load_custom_monitor(str(checkpoint_path))
+            else:
+                self._load_checkpoint(Path(checkpoint_path), method_name)
 
         self.sidecar = UnifiedMonitorSidecar(
             monitor_id=f"xmonitor/{self.method_name}",
@@ -443,11 +447,30 @@ class SGLangXMonitorRuntime:
             abort_probe=getattr(server_args, "xmonitor_abort_probe", None),
         )
 
+    def _load_custom_monitor(self, spec_or_path: str | Path) -> None:
+        mon, layers, mname = load_monitor(
+            spec_or_path, device=self.device, abort_probe=self.abort_probe
+        )
+        self.multi_bank = mon
+        if layers:
+            self.tapped_layers = [l for l in layers if 0 <= l < self.n_total_layers]
+            self.layer_to_slot = {l: idx for idx, l in enumerate(self.tapped_layers)}
+            self.n_layers = len(self.tapped_layers)
+        if getattr(mon, "d_model", None):
+            self.d_model = int(mon.d_model)
+        self.method_name = mname
+        self.checkpoint_loaded = True
+
     def _load_checkpoint(self, ckpt_path: Path, method_name: str) -> None:
         if not ckpt_path.exists():
             logger.warning("[xmonitor] Checkpoint %s not found; running in telemetry-only mode.", ckpt_path)
             return
         bundle = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+
+        # Support custom user StreamingMonitor checkpoints (`save_custom_monitor`)
+        if isinstance(bundle, dict) and bundle.get("format") == CUSTOM_MONITOR_FORMAT:
+            self._load_custom_monitor(ckpt_path)
+            return
 
         # Support v0.2 streaming MultiProbeBank checkpoints
         if bundle.get("format") == "xmonitor_v2_multi_probe_bank":
