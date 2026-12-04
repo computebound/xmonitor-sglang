@@ -347,7 +347,7 @@ def apply_runtime_plugin() -> bool:
         def _wrapped_load_model(self, *args, **kwargs):
             res = _orig_load_model(self, *args, **kwargs)
             if getattr(self, "xmonitor_runtime", None) is None and getattr(self.server_args, "enable_xmonitor", False):
-                from .sglang_runtime import SGLangXMonitorRuntime
+                from .runtime import SGLangXMonitorRuntime
 
                 self.xmonitor_runtime = SGLangXMonitorRuntime.from_server_args(
                     self.model, self.server_args, self.tp_rank, self.device
