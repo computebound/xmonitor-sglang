@@ -1,29 +1,42 @@
-# `xmonitor-sglang` — Zero-Edit Residual-Stream Observation Plugin for SGLang
+# xmonitor-sglang
 
-Out-of-tree **SGLang** plugin (`sglang.srt.plugins`) for reading post-layer residual activations and running **any** portable [`xmonitor`](https://github.com/kedarkolluri/xmonitor) classifier, router, or monitor pack live inside unpatched SGLang — with **CUDA Graphs** and **RadixCache** ON and zero edits to `site-packages/sglang`.
+SGLang plugin that taps post-layer hidden states (`hidden_states + residual`) and scores [xmonitor](https://github.com/kedarkolluri/xmonitor) `.pt` classifier packs during generation.
 
-## Reference Stress Tests (NVIDIA GB10)
+Keeps CUDA Graphs and RadixCache enabled without modifying `site-packages/sglang`. Scores are returned in `/v1/chat/completions` as `x_monitor` (non-streaming) and as SSE frames every `N` tokens plus a final frame before `data: [DONE]`.
 
-- **`Qwen3.8-27B` (unpatched SGLang `0.5.9`, 34-classifier reference pack, CUDA Graphs + RadixCache ON, `c=8`)**: **`30.70` vs `31.88 tok/s` stock (`+3.70%` overhead, `0.55–0.59 ms` readout, `0.0000` cold-vs-warm RadixCache drift)**.
-- **`Qwen3-4B` (500 simultaneous classifiers, CUDA Graphs ON)**: `96.20` vs `108.30 tok/s` stock, `pearson_r = 1.0`, `0.0000` diff vs eager.
+## Install
 
-## Quickstart
+Install into your existing SGLang environment:
 
 ```bash
-# Install into your existing SGLang environment (zero version conflicts)
-pip install --no-deps -e ../xmonitor
-pip install --no-deps -e .
+pip install --no-deps \
+  git+https://github.com/kedarkolluri/xmonitor.git \
+  git+https://github.com/kedarkolluri/xmonitor-sglang.git
+```
 
+## Usage
+
+```bash
 xmonitor-sglang status
 
 xmonitor-sglang serve \
   --model-path Qwen/Qwen3.8-27B \
   --attention-backend triton \
-  --xmonitor-checkpoint ./open_probe_pack_qwen3_8_27b.pt \
+  --xmonitor-checkpoint ./pack.pt \
   --xmonitor-layers 15,31,39,47,63 \
   --xmonitor-stream-interval 16 \
   --port 30000
 ```
+
+## How it works
+
+- Registers through `sglang.srt.plugins` (and `sitecustomize` autoload via `xmonitor-sglang serve`).
+- Copies tapped layer outputs into a pre-allocated static GPU buffer on TP rank 0 inside CUDA Graphs, then runs `MultiProbeBank` outside the graph.
+- Syncs `origin_input_ids`, `prefix_len`, aborts, and `flush_cache()` with `MultiProbeBank`'s prefix-anchor LRU cache so cold and warm RadixCache hits match (`0.0000` diff on 4B/27B tests).
+
+On `Qwen3.8-27B` with 34 classifiers active (`c=8`, CUDA Graphs ON, NVIDIA GB10): `30.70` vs `31.88 tok/s` stock (`+3.70%`), `0.55–0.59 ms` readout.
+
+## Tests
 
 ```bash
 pytest tests -v
@@ -31,4 +44,4 @@ pytest tests -v
 
 ## License
 
-Apache-2.0 — see [`LICENSE`](LICENSE).
+Apache-2.0
