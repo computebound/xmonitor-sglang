@@ -23,8 +23,8 @@ import torch.nn as nn
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from xmonitor.representation.causal_dflash import CausalDFlashCompanion
-from xmonitor.serving.sglang_runtime import SGLangXMonitorRuntime, _DualTurn0Encoder, _RequestState
+from xmonitor_sglang._legacy.representation.causal_dflash import CausalDFlashCompanion
+from xmonitor_sglang.runtime import SGLangXMonitorRuntime, _DualTurn0Encoder, _RequestState
 
 
 class _DummyModel(nn.Module):

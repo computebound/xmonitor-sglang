@@ -1,0 +1,28 @@
+# EAGLE-4-style drop-in SGLang + XMonitor container image
+#
+# Build:
+#   docker build -f sglang_plugin/Dockerfile.sglang-xmonitor -t sglang-xmonitor:0.1.0 .
+#
+# Run (OpenAI /v1/chat/completions with read-only `x_monitor` telemetry):
+#   docker run --gpus all --ipc host -p 127.0.0.1:30000:30000 \
+#     -v ~/.cache/huggingface:/root/.cache/huggingface \
+#     -v $(pwd)/artifacts:/models/xmonitor \
+#     sglang-xmonitor:0.1.0 \
+#     --model-path Qwen/Qwen3.8-27B --host 0.0.0.0 --port 30000 \
+#     --enable-xmonitor \
+#     --xmonitor-checkpoint /models/xmonitor/xmonitor_qwen_bundle.pt \
+#     --xmonitor-method Causal_5L_DFlashKV_DualTurn0 \
+#     --xmonitor-layers 32,40,47,55
+
+FROM lmsysorg/sglang:v0.5.9-cu126
+
+WORKDIR /opt/xmonitor
+COPY pyproject.toml README.md /opt/xmonitor/
+COPY sglang_plugin /opt/xmonitor/sglang_plugin
+
+# Install xmonitor as an editable plugin with zero extra heavy deps & apply the 5-file SGLang patch
+RUN pip install --no-cache-dir --no-deps -e /opt/xmonitor && \
+    xmonitor-sglang install && \
+    xmonitor-sglang status
+
+ENTRYPOINT ["python3", "-m", "sglang.launch_server"]

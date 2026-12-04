@@ -29,10 +29,10 @@ def _find_sglang_root(explicit: str | None = None) -> Path:
 
 
 def _load_patcher():
-    plugin_root = Path(__file__).resolve().parents[4]
+    plugin_root = Path(__file__).resolve().parents[1]
     if str(plugin_root) not in sys.path:
         sys.path.insert(0, str(plugin_root))
-    import install_xmonitor_sglang as patcher
+    from . import _static_patcher as patcher
     return patcher
 
 
@@ -78,8 +78,8 @@ def cmd_export_patch(args: argparse.Namespace) -> None:
 def cmd_serve(args: argparse.Namespace, extra_sglang_args: list[str]) -> None:
     """Launch SGLang with x_monitor active (automatically enables zero-edit autoload if unpatched)."""
     env = os.environ.copy()
-    autoload_dir = str(Path(__file__).resolve().parents[2] / "_autoload")
-    pkg_root = str(Path(__file__).resolve().parents[4])
+    autoload_dir = str(Path(__file__).resolve().parent / "_autoload")
+    pkg_root = str(Path(__file__).resolve().parents[1])
     prev_pp = env.get("PYTHONPATH", "")
     parts = [autoload_dir, pkg_root] + ([prev_pp] if prev_pp else [])
     env["PYTHONPATH"] = os.pathsep.join(parts)

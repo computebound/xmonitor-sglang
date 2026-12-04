@@ -27,17 +27,17 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from ....representation.base import RMSNorm, apply_anchor_centering
-from ....representation.causal_dflash import CausalDFlashCompanion
-from ....representation.deepmind_probes import (
+from ._legacy.representation.base import RMSNorm, apply_anchor_centering
+from ._legacy.representation.causal_dflash import CausalDFlashCompanion
+from ._legacy.representation.deepmind_probes import (
     DeepMindAttentionProbe,
     DeepMindMaxRollingMeansProbe,
     DeepMindMultiMaxProbe,
 )
-from ....representation.mlp import StatelessMLPProbe
-from ....schema import DecisionModelCategory
-from ...sidecar import UnifiedMonitorSidecar
-from ...streaming_bank import MultiProbeBank, PROMPT_ANCHOR_WINDOW, _hash_token_prefix
+from ._legacy.representation.mlp import StatelessMLPProbe
+from ._legacy.schema import DecisionModelCategory
+from ._legacy.sidecar import UnifiedMonitorSidecar
+from xmonitor.streaming_bank import MultiProbeBank, PROMPT_ANCHOR_WINDOW, _hash_token_prefix
 
 
 class _DualTurn0Encoder(nn.Module):

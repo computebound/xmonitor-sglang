@@ -1,4 +1,4 @@
-"""Integration tests for the zero-file-edit SGLang plugin (`xmonitor.serving.sglang_plugin`).
+"""Integration tests for the zero-file-edit SGLang plugin (`xmonitor_sglang.plugin`).
 
 Verifies every failure mode reported in Issue #5 on an UNPATCHED SGLang runtime:
   1. `ServerArgs` CLI option propagation through `prepare_server_args` / `from_cli_args`,
@@ -33,7 +33,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from xmonitor.serving import sglang_plugin
+from xmonitor_sglang import plugin as sglang_plugin
 
 
 # ---------------------------------------------------------------------------
