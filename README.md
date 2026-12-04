@@ -1,6 +1,6 @@
 # xmonitor-sglang
 
-SGLang plugin that taps post-layer hidden states (`hidden_states + residual`) and scores [xmonitor](https://github.com/kedarkolluri/xmonitor) `.pt` classifier packs during generation.
+SGLang plugin that taps post-layer hidden states (`hidden_states + residual`) and scores [xmonitor](https://github.com/computebound/xmonitor) `.pt` classifier packs during generation.
 
 Keeps CUDA Graphs and RadixCache enabled without modifying `site-packages/sglang`. Scores are returned in `/v1/chat/completions` as `x_monitor` (non-streaming) and as SSE frames every `N` tokens plus a final frame before `data: [DONE]`.
 
@@ -10,8 +10,8 @@ Install into your existing SGLang environment:
 
 ```bash
 pip install --no-deps \
-  git+https://github.com/kedarkolluri/xmonitor.git \
-  git+https://github.com/kedarkolluri/xmonitor-sglang.git
+  git+https://github.com/computebound/xmonitor.git \
+  git+https://github.com/computebound/xmonitor-sglang.git
 ```
 
 ## Usage

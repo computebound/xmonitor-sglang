@@ -16,9 +16,9 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/kedarkolluri/xmonitor-sglang"
-Repository = "https://github.com/kedarkolluri/xmonitor-sglang"
-Issues = "https://github.com/kedarkolluri/xmonitor-sglang/issues"
+Homepage = "https://github.com/computebound/xmonitor-sglang"
+Repository = "https://github.com/computebound/xmonitor-sglang"
+Issues = "https://github.com/computebound/xmonitor-sglang/issues"
 
 [project.optional-dependencies]
 dev = ["pytest>=8.0", "pydantic>=2.0", "torch>=2.1"]
