@@ -28,7 +28,7 @@ xmonitor-sglang serve \
   --port 30000
 ```
 
-## How it works
+## Implementation
 
 - Registers through `sglang.srt.plugins` (and `sitecustomize` autoload via `xmonitor-sglang serve`).
 - Copies tapped layer outputs into a pre-allocated static GPU buffer on TP rank 0 inside CUDA Graphs, then runs `MultiProbeBank` outside the graph.
