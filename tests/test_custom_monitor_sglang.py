@@ -144,3 +144,33 @@ def test_sglang_runtime_loads_multiple_independent_monitors_different_layers(tmp
     fin = rt.finalize_request(9, session_id="s9")
     assert set(fin["monitors"].keys()) == {"a", "b"}
     assert fin["capture_stats"]["tapped_layers"] == [0, 1, 2, 3]
+
+
+def test_sglang_models_card_and_per_request_filter(tmp_path: pathlib.Path):
+    from xmonitor_sglang.plugin import (
+        _attach_monitors_to_model_list,
+        _attach_xmonitor_to_non_stream_response,
+    )
+
+    d = 10
+    m1 = _UserCustomMLP([0, 2], d)
+    p1 = tmp_path / "s_0_2.pt"
+    cls_spec = f"{pathlib.Path(__file__).resolve()}:_UserCustomMLP"
+    save_custom_monitor(p1, monitor_class=cls_spec, tapped_layers=[0, 2], d_model=d, state_dict=m1.net.state_dict())
+
+    sa = SimpleNamespace(enable_xmonitor=True, xmonitor_checkpoint=f"a={p1}", xmonitor_layers=None, xmonitor_method="auto")
+    resp = {"object": "list", "data": [{"id": "demo-model", "object": "model"}]}
+    out = _attach_monitors_to_model_list(resp, sa)
+    assert out["data"][0]["x_monitors"]["monitors"][0]["name"] == "a"
+    assert out["data"][0]["x_monitors"]["tapped_layers"] == [0, 2]
+
+    # Per-request filtering in _attach_xmonitor_to_non_stream_response
+    ret = [{"meta_info": {"x_monitor": {"monitors": {"a": {"status": "ok"}, "b": {"status": "ok"}}, "probes": {}, "alerts": [], "warnings": []}}}]
+    r_disabled = SimpleNamespace(x_monitor=None)
+    _attach_xmonitor_to_non_stream_response(r_disabled, ret, request=SimpleNamespace(x_monitor=False))
+    assert r_disabled.x_monitor is None
+
+    r_only_a = SimpleNamespace(x_monitor=None)
+    _attach_xmonitor_to_non_stream_response(r_only_a, ret, request=SimpleNamespace(x_monitor=["a"]))
+    assert list(r_only_a.x_monitor["monitors"].keys()) == ["a"]
+
