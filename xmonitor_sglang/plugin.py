@@ -103,6 +103,10 @@ def _patch_server_args(ServerArgs: Any) -> None:
         extracted = {
             k: kwargs.pop(k, default) for k, default in _XMONITOR_ARG_DEFAULTS.items()
         }
+        if isinstance(extracted.get("xmonitor_checkpoint"), (list, tuple)):
+            extracted["xmonitor_checkpoint"] = ",".join(
+                str(x) for x in extracted["xmonitor_checkpoint"] if x
+            ) or None
         _orig_init(self, *args, **kwargs)
         for k, v in extracted.items():
             setattr(self, k, v)
@@ -129,9 +133,11 @@ def _patch_server_args(ServerArgs: Any) -> None:
         if "--xmonitor-checkpoint" not in existing:
             parser.add_argument(
                 "--xmonitor-checkpoint",
-                type=str,
-                default=_XMONITOR_ARG_DEFAULTS["xmonitor_checkpoint"],
-                help="Path to xmonitor checkpoint bundle (.pt).",
+                "--xmonitor",
+                dest="xmonitor_checkpoint",
+                action="append",
+                default=None,
+                help="Monitor checkpoint (.pt) or module:Class[@weights.pt]. Repeat flag or comma-separate for multiple independent monitors.",
             )
         if "--xmonitor-method" not in existing:
             parser.add_argument(
@@ -180,7 +186,11 @@ def _patch_server_args(ServerArgs: Any) -> None:
                     setattr(args, name, default)
             obj = _orig_from_cli(cls, args)
             obj.enable_xmonitor = bool(getattr(args, "enable_xmonitor", False))
-            obj.xmonitor_checkpoint = getattr(args, "xmonitor_checkpoint", None)
+            raw_ckpt = getattr(args, "xmonitor_checkpoint", None)
+            if isinstance(raw_ckpt, (list, tuple)):
+                obj.xmonitor_checkpoint = ",".join(str(x) for x in raw_ckpt if x) or None
+            else:
+                obj.xmonitor_checkpoint = raw_ckpt
             obj.xmonitor_method = getattr(args, "xmonitor_method", "auto")
             obj.xmonitor_layers = getattr(args, "xmonitor_layers", None)
             obj.xmonitor_stream_interval = int(getattr(args, "xmonitor_stream_interval", 0) or 0)

@@ -19,11 +19,13 @@ pip install --no-deps \
 ```bash
 xmonitor-sglang status
 
+# Run one or many independent monitors (different architectures & layers — engine taps the union once):
 xmonitor-sglang serve \
   --model-path Qwen/Qwen3.8-27B \
   --attention-backend triton \
-  --xmonitor-checkpoint ./pack.pt \
-  --xmonitor-layers 15,31,39,47,63 \
+  --xmonitor safety=./bank.pt \
+  --xmonitor persona=./persona_dist.pt \
+  --xmonitor gru=./my_gru.py:MyGRUMonitor@./gru_weights.pt \
   --xmonitor-stream-interval 16 \
   --port 30000
 ```

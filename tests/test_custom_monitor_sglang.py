@@ -107,3 +107,40 @@ def test_sglang_runtime_loads_and_runs_custom_pytorch_monitor(tmp_path: pathlib.
     assert snap is not None and snap["token_index"] == 2
     fin = rt.finalize_request(5, session_id="s5")
     assert fin["event_type"] == "final" and isinstance(fin["mlp_score"], float)
+
+
+def test_sglang_runtime_loads_multiple_independent_monitors_different_layers(tmp_path: pathlib.Path):
+    torch.manual_seed(2)
+    d = 10
+    m1 = _UserCustomMLP([0, 2], d)
+    m2 = _UserCustomMLP([1, 3], d)
+    p1 = tmp_path / "s_0_2.pt"
+    p2 = tmp_path / "s_1_3.pt"
+    cls_spec = f"{pathlib.Path(__file__).resolve()}:_UserCustomMLP"
+    save_custom_monitor(p1, monitor_class=cls_spec, tapped_layers=[0, 2], d_model=d, state_dict=m1.net.state_dict())
+    save_custom_monitor(p2, monitor_class=cls_spec, tapped_layers=[1, 3], d_model=d, state_dict=m2.net.state_dict())
+
+    model = _FakeModel(n_layers=4)
+    rt = SGLangXMonitorRuntime(
+        model=model,
+        tapped_layers=[0],
+        checkpoint_path=f"a={p1},b={p2}",
+        method_name="auto",
+        backbone_name="dummy",
+        tp_rank=0,
+        device="cpu",
+    )
+    assert rt.tapped_layers == [0, 1, 2, 3]
+
+    class _Mode:
+        def is_extend(self):
+            return False
+
+    fb = SimpleNamespace(forward_mode=_Mode(), req_pool_indices=torch.tensor([9]))
+    rt.on_forward_start(fb)
+    for l_idx in range(4):
+        model.layers[l_idx](torch.randn(1, d))
+    rt.on_forward_end(fb)
+    fin = rt.finalize_request(9, session_id="s9")
+    assert set(fin["monitors"].keys()) == {"a", "b"}
+    assert fin["capture_stats"]["tapped_layers"] == [0, 1, 2, 3]
