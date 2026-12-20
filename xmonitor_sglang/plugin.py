@@ -15,7 +15,14 @@ import logging
 import time
 from typing import Any, Dict, Optional
 
-from xmonitor.monitor import describe_monitor_from_spec, filter_xmonitor_payload
+from xmonitor.kernels import steer_spec_cache_salt
+from xmonitor.monitor import (
+    describe_monitor_from_spec,
+    extract_steering_vectors,
+    filter_xmonitor_payload,
+    load_monitor,
+    parse_xsteer_request_spec,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +41,7 @@ _XMONITOR_ARG_DEFAULTS: Dict[str, Any] = {
     "xmonitor_layers": None,
     "xmonitor_stream_interval": 0,
     "xmonitor_abort_probe": None,
+    "xmonitor_auto_steer": None,
 }
 
 _XMONITOR_ARG_TYPES: Dict[str, Any] = {
@@ -43,6 +51,7 @@ _XMONITOR_ARG_TYPES: Dict[str, Any] = {
     "xmonitor_layers": Optional[str],
     "xmonitor_stream_interval": int,
     "xmonitor_abort_probe": Optional[str],
+    "xmonitor_auto_steer": Optional[str],
 }
 
 
@@ -169,6 +178,13 @@ def _patch_server_args(ServerArgs: Any) -> None:
                 default=_XMONITOR_ARG_DEFAULTS["xmonitor_abort_probe"],
                 help="Optional probe name that triggers abort_triggered flag when crossing tau_alert.",
             )
+        if "--xmonitor-auto-steer" not in existing:
+            parser.add_argument(
+                "--xmonitor-auto-steer",
+                type=str,
+                default=_XMONITOR_ARG_DEFAULTS["xmonitor_auto_steer"],
+                help="Optional closed-loop escalation rules: `probe:steer:alpha[:threshold][,...]`.",
+            )
 
     ServerArgs.add_cli_args = _wrapped_add_cli
 
@@ -197,6 +213,7 @@ def _patch_server_args(ServerArgs: Any) -> None:
             obj.xmonitor_layers = getattr(args, "xmonitor_layers", None)
             obj.xmonitor_stream_interval = int(getattr(args, "xmonitor_stream_interval", 0) or 0)
             obj.xmonitor_abort_probe = getattr(args, "xmonitor_abort_probe", None)
+            obj.xmonitor_auto_steer = getattr(args, "xmonitor_auto_steer", None)
             return obj
 
         ServerArgs.from_cli_args = _wrapped_from_cli
@@ -279,14 +296,45 @@ def _get_request_xmonitor_opt(request: Any) -> Any:
     return None
 
 
+def _get_request_xsteer_opt(request: Any) -> Dict[str, Any]:
+    if request is None:
+        return {}
+    raw = getattr(request, "x_steer", None)
+    if raw is None:
+        extra = getattr(request, "model_extra", None)
+        if isinstance(extra, dict) and "x_steer" in extra:
+            raw = extra["x_steer"]
+    if raw is None:
+        return {}
+    return parse_xsteer_request_spec(raw)
+
+
+_SPEC_STEER_CACHE: Dict[str, list[str]] = {}
+
+
 def _attach_monitors_to_model_list(resp: Any, server_args: Any) -> Any:
     if resp is None or server_args is None or not getattr(server_args, "enable_xmonitor", False):
         return resp
-    desc = describe_monitor_from_spec(
-        getattr(server_args, "xmonitor_checkpoint", None),
-        layers=getattr(server_args, "xmonitor_layers", None),
-        method=str(getattr(server_args, "xmonitor_method", "auto") or "auto"),
+    ckpt = getattr(server_args, "xmonitor_checkpoint", None)
+    method = str(getattr(server_args, "xmonitor_method", "auto") or "auto")
+    desc = dict(
+        describe_monitor_from_spec(
+            ckpt,
+            layers=getattr(server_args, "xmonitor_layers", None),
+            method=method,
+        )
     )
+    if "steerable_monitors" not in desc and ckpt:
+        ck = str(ckpt)
+        cached = _SPEC_STEER_CACHE.get(ck)
+        if cached is None:
+            try:
+                mon, _l, _m = load_monitor(ck, device="cpu", method=method)
+                cached = sorted(extract_steering_vectors(mon).keys())
+            except Exception:
+                cached = []
+            _SPEC_STEER_CACHE[ck] = cached
+        desc["steerable_monitors"] = list(cached)
     cards = resp.get("data") if isinstance(resp, dict) else getattr(resp, "data", None)
     for card in cards or ():
         if isinstance(card, dict):
@@ -297,6 +345,54 @@ def _attach_monitors_to_model_list(resp: Any, server_args: Any) -> Any:
             except Exception:
                 pass
     return resp
+
+
+def _inject_xmonitor_opts_into_adapted_request(adapted_request: Any, request: Any) -> None:
+    """Propagate `x_steer` and `x_monitor: false` into SGLang's `GenerateReqInput` sampling_params."""
+    if adapted_request is None or request is None:
+        return
+    xm_opt = _get_request_xmonitor_opt(request)
+    steer_spec = _get_request_xsteer_opt(request)
+    if xm_opt is not False and not steer_spec:
+        return
+
+    sp = getattr(adapted_request, "sampling_params", None)
+    if sp is None:
+        sp = {}
+        try:
+            adapted_request.sampling_params = sp
+        except Exception:
+            return
+    if isinstance(sp, dict):
+        cp = sp.get("custom_params")
+        cp_merged = dict(cp) if isinstance(cp, dict) else {}
+        if xm_opt is False:
+            cp_merged["__x_monitor_disabled__"] = True
+        if steer_spec:
+            cp_merged["__x_steer__"] = steer_spec
+            cp_merged["__x_steer_salt__"] = steer_spec_cache_salt(steer_spec)
+        sp["custom_params"] = cp_merged
+    else:
+        cp = getattr(sp, "custom_params", None)
+        cp_merged = dict(cp) if isinstance(cp, dict) else {}
+        if xm_opt is False:
+            cp_merged["__x_monitor_disabled__"] = True
+        if steer_spec:
+            cp_merged["__x_steer__"] = steer_spec
+            cp_merged["__x_steer_salt__"] = steer_spec_cache_salt(steer_spec)
+        try:
+            sp.custom_params = cp_merged
+        except Exception:
+            pass
+
+    # RadixCache isolation: prevent steered KV entries from contaminating unsteered prefix cache
+    if steer_spec:
+        for attr in ("no_cache", "disable_radix_cache"):
+            if hasattr(adapted_request, attr):
+                try:
+                    setattr(adapted_request, attr, True)
+                except Exception:
+                    pass
 
 
 def _wrap_generate_request_cls(tm_cls: Any) -> None:
@@ -435,6 +531,22 @@ def apply_runtime_plugin() -> bool:
 
         ModelRunner.load_model = _wrapped_load_model
         ModelRunner._forward_raw = _wrapped_forward_raw
+
+        if hasattr(ModelRunner, "sample"):
+            _orig_mr_sample = ModelRunner.sample
+
+            def _wrapped_mr_sample(self, logits_output, forward_batch, *args, **kwargs):
+                next_ids = _orig_mr_sample(self, logits_output, forward_batch, *args, **kwargs)
+                rt = getattr(self, "xmonitor_runtime", None)
+                if rt is not None and getattr(rt, "needs_logit_feats", False):
+                    logits = getattr(logits_output, "next_token_logits", None)
+                    req_pool = getattr(forward_batch, "req_pool_indices", None)
+                    if logits is not None and req_pool is not None and next_ids is not None:
+                        rt.record_sampled_logit_feats(req_pool, logits, next_ids)
+                return next_ids
+
+            ModelRunner.sample = _wrapped_mr_sample
+
         ModelRunner._xmonitor_runtime_wrapped = True
 
     # 3. SchedulerOutputProcessorMixin:
@@ -506,10 +618,23 @@ def apply_runtime_plugin() -> bool:
 
             def _wrapped_run_batch(self, batch, *args, **kwargs):
                 rt = _get_scheduler_xmonitor_rt(self)
-                if rt is not None and hasattr(rt, "register_batch_reqs"):
-                    reqs = getattr(batch, "reqs", None)
-                    if reqs:
-                        rt.register_batch_reqs(reqs)
+                reqs = getattr(batch, "reqs", None)
+                if rt is not None and reqs and hasattr(rt, "register_batch_reqs"):
+                    rt.register_batch_reqs(reqs)
+                # RadixCache isolation: disable prefix cache writeback on steered requests
+                if reqs:
+                    for req in reqs:
+                        sp = getattr(req, "sampling_params", None)
+                        cp = getattr(sp, "custom_params", None) if sp is not None else None
+                        if getattr(req, "x_steer", None) or (isinstance(cp, dict) and cp.get("__x_steer__")):
+                            if hasattr(req, "prefix_indices"):
+                                pass
+                            for attr in ("no_cache", "disable_radix_cache"):
+                                if hasattr(req, attr):
+                                    try:
+                                        setattr(req, attr, True)
+                                    except Exception:
+                                        pass
                 return _orig_run_batch(self, batch, *args, **kwargs)
 
             SchedulerCls.run_batch = _wrapped_run_batch
@@ -556,11 +681,9 @@ def apply_runtime_plugin() -> bool:
     ):
         _patch_protocol_model(getattr(proto_mod, cls_name, None))
     for req_cls_name in ("ChatCompletionRequest", "CompletionRequest"):
-        _patch_protocol_model(
-            getattr(proto_mod, req_cls_name, None),
-            field_name="x_monitor",
-            field_type=Any,
-        )
+        req_cls = getattr(proto_mod, req_cls_name, None)
+        _patch_protocol_model(req_cls, field_name="x_monitor", field_type=Any)
+        _patch_protocol_model(req_cls, field_name="x_steer", field_type=Any)
     _patch_protocol_model(
         getattr(proto_mod, "ModelCard", None),
         field_name="x_monitors",
@@ -591,6 +714,17 @@ def apply_runtime_plugin() -> bool:
 
     ServingChat = chat_mod.OpenAIServingChat
     if not getattr(ServingChat, "_xmonitor_chat_wrapped", False):
+        if hasattr(ServingChat, "_convert_to_internal_request"):
+            _orig_convert = ServingChat._convert_to_internal_request
+
+            def _wrapped_convert(self, request, *args, **kwargs):
+                res = _orig_convert(self, request, *args, **kwargs)
+                adapted = res[0] if isinstance(res, tuple) and len(res) >= 1 else res
+                _inject_xmonitor_opts_into_adapted_request(adapted, request)
+                return res
+
+            ServingChat._convert_to_internal_request = _wrapped_convert
+
         if hasattr(ServingChat, "_build_chat_response"):
             _orig_build_chat_response = ServingChat._build_chat_response
 

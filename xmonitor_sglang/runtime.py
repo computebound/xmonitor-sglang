@@ -14,6 +14,7 @@ Hooks directly into SGLang's `ModelRunner`:
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import os
@@ -21,7 +22,7 @@ import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 import torch
@@ -37,7 +38,22 @@ from ._legacy.representation.deepmind_probes import (
 from ._legacy.representation.mlp import StatelessMLPProbe
 from ._legacy.schema import DecisionModelCategory
 from ._legacy.sidecar import UnifiedMonitorSidecar
-from xmonitor.monitor import CUSTOM_MONITOR_FORMAT, is_custom_monitor_spec, load_monitor
+from xmonitor.kernels import (
+    ApertureSteerRouter,
+    AutoSteerPolicy,
+    FusedCaptureBuffer,
+    SteerDirective,
+    ensure_xmonitor_custom_ops,
+    parse_autosteer_rules_env,
+    parse_xsteer_directives,
+)
+from xmonitor.monitor import (
+    CUSTOM_MONITOR_FORMAT,
+    describe_monitor,
+    extract_steering_vectors,
+    is_custom_monitor_spec,
+    load_monitor,
+)
 from xmonitor.streaming_bank import MultiProbeBank, PROMPT_ANCHOR_WINDOW, _hash_token_prefix
 
 
@@ -311,8 +327,55 @@ class _SessionHistory:
             del self.hist_sal[:drop]
 
 
+@torch.inference_mode()
+def _compute_batch_logit_feats(logits: torch.Tensor, token_ids: torch.Tensor) -> torch.Tensor:
+    """Compute `[B, 4]` decode-time logit uncertainty stats `[tok_logprob, entropy, top1-top2 margin, tok_prob]` on GPU."""
+    x = logits.float()
+    if x.ndim == 1:
+        x = x.unsqueeze(0)
+    v = int(x.shape[-1])
+    lse = torch.logsumexp(x, dim=-1, keepdim=True)
+    log_probs = x - lse
+    probs = torch.exp(log_probs)
+    idx = token_ids.to(device=x.device, dtype=torch.long).reshape(-1)
+    if idx.shape[0] > x.shape[0]:
+        idx = idx[: x.shape[0]]
+    elif idx.shape[0] < x.shape[0]:
+        x = x[: idx.shape[0]]
+        log_probs = log_probs[: idx.shape[0]]
+        probs = probs[: idx.shape[0]]
+    idx = idx.clamp(0, max(0, v - 1))
+    tok_lp = log_probs.gather(-1, idx.unsqueeze(-1)).squeeze(-1)
+    tok_p = torch.exp(tok_lp.clamp(min=-40.0))
+    ent = (-(probs * log_probs.clamp(min=-100.0)).sum(dim=-1)).clamp(min=0.0)
+    if v >= 2:
+        top2 = torch.topk(x, k=2, dim=-1).values
+        margin = (top2[:, 0] - top2[:, 1]).abs()
+    else:
+        margin = torch.zeros_like(tok_lp)
+    return torch.stack((tok_lp, ent, margin, tok_p), dim=-1)
+
+
+def _monitor_accepts_logit_feats(mon: Any) -> bool:
+    if mon is None:
+        return False
+    child_flags = getattr(mon, "_child_accepts_logits", None)
+    if isinstance(child_flags, (list, tuple)):
+        return any(bool(x) for x in child_flags)
+    if getattr(mon, "accepts_logit_feats", False):
+        return True
+    fn = getattr(mon, "on_decode_step", None)
+    if callable(fn):
+        try:
+            sig = inspect.signature(fn)
+            return "logit_feats" in sig.parameters
+        except Exception:
+            return False
+    return False
+
+
 class SGLangXMonitorRuntime:
-    """In-process read-only internal-state telemetry runtime for SGLang ModelRunner."""
+    """In-process internal-state telemetry & Aperture steering runtime for SGLang ModelRunner."""
 
     def __init__(
         self,
@@ -326,8 +389,10 @@ class SGLangXMonitorRuntime:
         win_size: int = 256,
         stream_interval: int = 0,
         abort_probe: str | None = None,
-        max_cg_tokens: int = 256,
+        max_cg_tokens: int = 2048,
+        auto_steer_rules: Sequence[Any] | None = None,
     ):
+        ensure_xmonitor_custom_ops()
         self.tp_rank = int(tp_rank)
         self.device = torch.device(device)
         self.backbone_name = backbone_name
@@ -373,12 +438,32 @@ class SGLangXMonitorRuntime:
             model_dtype = next(model.parameters()).dtype
         except StopIteration:
             model_dtype = torch.bfloat16 if self.device.type == "cuda" else torch.float32
+        if self.d_model <= 0:
+            for p in model.parameters():
+                if p.ndim >= 2:
+                    self.d_model = int(p.shape[-1])
+                    break
+        self.capture_dtype = model_dtype
 
-        if self.active and checkpoint_path:
-            if is_custom_monitor_spec(checkpoint_path):
-                self._load_custom_monitor(str(checkpoint_path))
+        raw_steer_bank: dict[str, dict[int, Any]] = {}
+        if checkpoint_path:
+            if self.active:
+                if is_custom_monitor_spec(checkpoint_path):
+                    self._load_custom_monitor(str(checkpoint_path))
+                else:
+                    self._load_checkpoint(Path(checkpoint_path), method_name)
+                if self.multi_bank is not None:
+                    raw_steer_bank = extract_steering_vectors(self.multi_bank)
             else:
-                self._load_checkpoint(Path(checkpoint_path), method_name)
+                # Non-zero TP ranks extract steering vectors only (CPU load -> GPU Aperture table)
+                # so TP>1 residual steering stays bit-identical across every TP rank!
+                try:
+                    tmp_mon, _tmp_layers, _tmp_name = load_monitor(str(checkpoint_path), device="cpu", method=method_name)
+                    raw_steer_bank = extract_steering_vectors(tmp_mon)
+                    if self.d_model <= 0 and getattr(tmp_mon, "d_model", None):
+                        self.d_model = int(tmp_mon.d_model)
+                except Exception:
+                    raw_steer_bank = {}
 
         self.sidecar = UnifiedMonitorSidecar(
             monitor_id=f"xmonitor/{self.method_name}",
@@ -391,17 +476,44 @@ class SGLangXMonitorRuntime:
             prompt_anchored=self.prompt_anchored,
         )
 
-        # Transient per-forward-pass capture buffer, CUDA-graph static buffer, per-request accumulators
+        # Single fixed-address `[max_tokens, L, d]` fused GPU capture buffer (works for eager, CUDA graphs & torch.compile!)
+        self.max_cg_tokens = max(256, int(max_cg_tokens))
         self._cur_forward_batch: Any = None
         self._step_buf: dict[int, torch.Tensor] = {}
-        self._cg_buf: torch.Tensor | None = None
         self._cg_captured: bool = False
-        if self.active and self.device.type == "cuda" and self.d_model > 0 and max_cg_tokens > 0:
-            self._cg_buf = torch.zeros(
-                (int(max_cg_tokens), self.n_layers, self.d_model),
+        self._fused_capture: FusedCaptureBuffer | None = (
+            FusedCaptureBuffer(
+                self.max_cg_tokens,
+                self.n_layers,
+                max(1, self.d_model),
+                dtype=self.capture_dtype,
                 device=self.device,
-                dtype=model_dtype,
             )
+            if (self.active and self.d_model > 0 and self.n_layers > 0)
+            else None
+        )
+
+        # Compact Aperture steering router (attached on ALL TP ranks when steering vectors exist!)
+        filtered_steer: dict[str, dict[int, Any]] = {}
+        for mname, per_l in raw_steer_bank.items():
+            valid_l = {int(li): v for li, v in per_l.items() if 0 <= int(li) < self.n_total_layers}
+            if valid_l:
+                filtered_steer[mname] = valid_l
+        self._steer_router = ApertureSteerRouter(
+            filtered_steer,
+            d_model=max(1, self.d_model),
+            max_tokens=self.max_cg_tokens,
+            dtype=self.capture_dtype,
+            device=self.device,
+        )
+        self.steered_layers: list[int] = list(self._steer_router.steered_layers)
+        self.auto_steer_policy = AutoSteerPolicy(list(auto_steer_rules or ()) if self.active else [])
+        self._slot_steer_specs: dict[int, Any] = {}
+        self._auto_steer_by_slot: dict[int, list[SteerDirective]] = {}
+        self._disabled_slots: set[int] = set()
+        self.needs_logit_feats: bool = self.active and _monitor_accepts_logit_feats(self.multi_bank)
+        self._pending_logit_feats: dict[int, torch.Tensor] = {}
+
         self._req_states: dict[int, _RequestState] = {}
         self._last_stream_emitted: dict[int, int] = {}
         self._slot_rids: dict[int, str] = {}
@@ -415,18 +527,37 @@ class SGLangXMonitorRuntime:
         if self.score_scope not in ("assistant", "prompt", "combined"):
             self.score_scope = "assistant"
         self._handles: list[Any] = []
+        self._orig_layer_forwards: dict[int, Any] = {}
 
-        if self.active:
+        if self.active or self._steer_router.has_vectors:
             self._register_hooks()
             logger.info(
-                "[xmonitor] Initialized on Rank 0 | layers=%s | method=%s | ckpt_loaded=%s | multi_probes=%d | stream_interval=%d | cg_buf=%s",
-                self.tapped_layers,
+                "[xmonitor] Initialized on tp_rank=%d (capture=%s) | layers=%s | method=%s | ckpt_loaded=%s | multi_probes=%d | steerable=%s | logit_feats=%s | auto_steer=%d | stream_interval=%d | cg_buf=%s",
+                self.tp_rank,
+                self.active,
+                self.tapped_layers if self.active else [],
                 self.method_name,
                 self.checkpoint_loaded,
                 self.multi_bank.total_probes if self.multi_bank is not None else 0,
+                self._steer_router.steerable_names,
+                self.needs_logit_feats,
+                len(self.auto_steer_policy.rules),
                 self.stream_interval,
-                tuple(self._cg_buf.shape) if self._cg_buf is not None else None,
+                tuple(self._fused_capture.buf.shape) if self._fused_capture is not None else None,
             )
+
+    @property
+    def _cg_buf(self) -> torch.Tensor | None:
+        return self._fused_capture.buf if self._fused_capture is not None else None
+
+    @property
+    def has_steering_vectors(self) -> bool:
+        return self._steer_router.has_vectors
+
+    def describe_monitors(self) -> dict[str, Any]:
+        desc = describe_monitor(self.multi_bank, tapped_layers=self.tapped_layers)
+        desc["steerable_monitors"] = list(self._steer_router.steerable_names)
+        return desc
 
     @classmethod
     def from_server_args(cls, model: nn.Module, server_args: Any, tp_rank: int, device: str) -> "SGLangXMonitorRuntime":
@@ -435,6 +566,12 @@ class SGLangXMonitorRuntime:
             layers = [int(x.strip()) for x in layers_str.split(",") if x.strip()]
         else:
             layers = [32, 40, 47, 55]
+        # Dynamically size static buffer from SGLang's configured batch / CUDA-graph limits
+        cg_bs = int(getattr(server_args, "cuda_graph_max_bs", 0) or 0)
+        max_reqs = int(getattr(server_args, "max_running_requests", 0) or 0)
+        chunk_sz = int(getattr(server_args, "chunked_prefill_size", 0) or 0)
+        max_cg_tokens = max(2048, cg_bs, max_reqs, min(chunk_sz, 16384) if chunk_sz > 0 else 0)
+        auto_rules = parse_autosteer_rules_env(getattr(server_args, "xmonitor_auto_steer", None))
         return cls(
             model=model,
             tapped_layers=layers,
@@ -445,6 +582,8 @@ class SGLangXMonitorRuntime:
             device=device,
             stream_interval=int(getattr(server_args, "xmonitor_stream_interval", 0) or 0),
             abort_probe=getattr(server_args, "xmonitor_abort_probe", None),
+            max_cg_tokens=max_cg_tokens,
+            auto_steer_rules=auto_rules,
         )
 
     def _load_custom_monitor(self, spec_or_path: str | Path) -> None:
@@ -580,61 +719,113 @@ class SGLangXMonitorRuntime:
         logger.warning("[xmonitor] Unrecognized checkpoint format at %s; running in telemetry-only mode.", ckpt_path)
 
     def _register_hooks(self) -> None:
-        for layer_idx in self.tapped_layers:
-            slot = self.layer_to_slot[layer_idx]
+        """Wrap tapped/steered decoder layers with CUDA-graph & torch.compile-safe fused custom ops."""
+        tap_by_layer = (
+            {layer_idx: self.layer_to_slot[layer_idx] for layer_idx in self.tapped_layers}
+            if self.active
+            else {}
+        )
+        steered_set = set(self.steered_layers)
+        all_layers = sorted(set(tap_by_layer.keys()) | steered_set)
+        for layer_idx in all_layers:
+            layer = self.layers_mod[layer_idx]
+            orig_fwd = layer.forward
+            self._orig_layer_forwards[layer_idx] = orig_fwd
+            c_slot = tap_by_layer.get(layer_idx)
+            do_steer = layer_idx in steered_set
+            fused_cap = self._fused_capture
+            steer_router = self._steer_router
 
-            def _make_hook(s: int):
-                def _hook(_mod, _inp, output):
-                    capturing = bool(self.device.type == "cuda" and torch.cuda.is_current_stream_capturing())
-                    if not capturing and self._cur_forward_batch is None:
-                        return None
-                    # SGLang fused residual layers return (hidden_states, residual); exact post-layer stream = sum!
-                    if isinstance(output, tuple):
-                        if len(output) >= 2 and output[1] is not None:
-                            h = output[0] + output[1]
-                        else:
-                            h = output[0]
-                    else:
-                        h = output
-                    # Ensure 2D [total_tokens, d_model]
-                    if h.ndim == 3:
-                        h = h.reshape(-1, h.shape[-1])
-                    if capturing:
-                        # Record pure tensor copy directly into the CUDA graph's static capture buffer!
-                        if self._cg_buf is not None and h.shape[0] <= self._cg_buf.shape[0]:
-                            self._cg_buf[: h.shape[0], s].copy_(h.detach())
-                            self._cg_captured = True
-                        return None
-                    self._step_buf[s] = h.detach()
-                    return None
-                return _hook
+            def _make_wrapped(fn, l_idx: int, slot: int | None, steer_on: bool):
+                if slot is not None and fused_cap is not None:
+                    def _wrapped_forward(*args, **kwargs):
+                        out = fn(*args, **kwargs)
+                        if steer_on:
+                            out = steer_router.apply_layer_output(l_idx, out)
+                        fused_cap.capture_output(slot, out)
+                        return out
+                else:
+                    def _wrapped_forward(*args, **kwargs):
+                        out = fn(*args, **kwargs)
+                        if steer_on:
+                            out = steer_router.apply_layer_output(l_idx, out)
+                        if slot is not None and self.active:
+                            if self._fused_capture is None:
+                                from xmonitor.kernels import split_layer_output_tensors
+                                h_probe, _ = split_layer_output_tensors(out)
+                                if h_probe is not None and h_probe.ndim >= 2:
+                                    self.d_model = int(h_probe.shape[-1])
+                                    self._fused_capture = FusedCaptureBuffer(
+                                        self.max_cg_tokens,
+                                        self.n_layers,
+                                        self.d_model,
+                                        dtype=h_probe.dtype,
+                                        device=h_probe.device,
+                                    )
+                            if self._fused_capture is not None:
+                                self._fused_capture.capture_output(slot, out)
+                        return out
 
-            self._handles.append(self.layers_mod[layer_idx].register_forward_hook(_make_hook(slot)))
+                return _wrapped_forward
+
+            layer.forward = _make_wrapped(orig_fwd, layer_idx, c_slot, do_steer)
+
+    def uninstall(self) -> None:
+        """Restore original decoder layer forwards (useful in tests)."""
+        for layer_idx, orig_fwd in self._orig_layer_forwards.items():
+            self.layers_mod[layer_idx].forward = orig_fwd
+        self._orig_layer_forwards.clear()
+        for h in self._handles:
+            try:
+                h.remove()
+            except Exception:
+                pass
+        self._handles.clear()
+
+    def _ensure_capture_capacity(self, needed_tokens: int) -> None:
+        if needed_tokens <= self.max_cg_tokens:
+            return
+        new_cap = max(int(needed_tokens), self.max_cg_tokens * 2)
+        if self._fused_capture is not None:
+            self._fused_capture.ensure_capacity(new_cap)
+        self._steer_router.ensure_capacity(new_cap)
+        self.max_cg_tokens = new_cap
+        for layer_idx, orig_fwd in list(self._orig_layer_forwards.items()):
+            self.layers_mod[layer_idx].forward = orig_fwd
+        self._orig_layer_forwards.clear()
+        self._register_hooks()
 
     def release_slot(self, req_pool_idx: int | None) -> None:
         """Clear all per-slot streaming state immediately (cancellation / slot reuse)."""
         if req_pool_idx is None:
             return
         sid = int(req_pool_idx)
+        rid = self._slot_rids.pop(sid, None)
         if self.multi_bank is not None:
             self.multi_bank.release_slot(sid)
         self._req_states.pop(sid, None)
         self._last_stream_emitted.pop(sid, None)
-        self._slot_rids.pop(sid, None)
         self._slot_input_ids.pop(sid, None)
+        self._slot_steer_specs.pop(sid, None)
+        self._auto_steer_by_slot.pop(sid, None)
+        self._disabled_slots.discard(sid)
+        self._pending_logit_feats.pop(sid, None)
+        if rid is not None:
+            self.auto_steer_policy.release(rid)
+        self.auto_steer_policy.release(str(sid))
 
     def on_flush_cache(self) -> None:
         """Reset prefix anchor/state caches and dangling slot state when SGLang flushes RadixCache."""
         if self.multi_bank is not None:
             self.multi_bank.clear_prefix_caches()
         self._legacy_anchor_cache.clear()
-        stale_slots = set(self._slot_rids.keys()) | set(self._req_states.keys())
+        stale_slots = set(self._slot_rids.keys()) | set(self._req_states.keys()) | set(self._slot_steer_specs.keys())
         for sid in stale_slots:
             self.release_slot(sid)
 
     def register_batch_reqs(self, reqs: Any) -> None:
-        """Bind active `req_pool_idx -> (rid, origin_input_ids)` and flush reused slots on rid change."""
-        if not self.active or not reqs:
+        """Bind active `req_pool_idx -> (rid, origin_input_ids, x_steer, x_monitor)` on ALL ranks."""
+        if (not self.active and not self._steer_router.has_vectors) or not reqs:
             return
         for req in reqs:
             slot_id = getattr(req, "req_pool_idx", None)
@@ -651,11 +842,107 @@ class SGLangXMonitorRuntime:
             if origin_ids is not None:
                 self._slot_input_ids[sid] = origin_ids
 
+            # Extract per-request `x_steer` and `x_monitor: false` from req or sampling_params.custom_params
+            sp = getattr(req, "sampling_params", None)
+            cp = getattr(sp, "custom_params", None) if sp is not None else None
+            xm_disabled = bool(
+                getattr(req, "x_monitor", None) is False
+                or (isinstance(cp, dict) and cp.get("__x_monitor_disabled__"))
+            )
+            if xm_disabled:
+                self._disabled_slots.add(sid)
+            steer_spec = getattr(req, "x_steer", None)
+            if steer_spec is None and isinstance(cp, dict):
+                steer_spec = cp.get("__x_steer__")
+            if steer_spec:
+                self._slot_steer_specs[sid] = steer_spec
+            elif sid in self._slot_steer_specs and prev_rid != rid:
+                self._slot_steer_specs.pop(sid, None)
+
+    @torch.inference_mode()
+    def record_sampled_logit_feats(
+        self,
+        req_pool_indices: Any,
+        logits: torch.Tensor | None,
+        next_token_ids: Any,
+    ) -> None:
+        """Compute & stash `[4]` GPU logit uncertainty stats per active slot after sampling."""
+        if not self.needs_logit_feats or logits is None or next_token_ids is None or req_pool_indices is None:
+            return
+        slots = (
+            req_pool_indices.detach().cpu().tolist()
+            if isinstance(req_pool_indices, torch.Tensor)
+            else list(req_pool_indices)
+        )
+        if not slots:
+            return
+        if isinstance(next_token_ids, torch.Tensor):
+            tok_t = next_token_ids.reshape(-1)
+        else:
+            tok_t = torch.tensor([int(x) for x in next_token_ids], dtype=torch.long, device=logits.device)
+        n = min(len(slots), int(logits.shape[0]), int(tok_t.shape[0]))
+        if n <= 0:
+            return
+        lf = _compute_batch_logit_feats(logits[:n], tok_t[:n])
+        for i in range(n):
+            sid = int(slots[i])
+            if sid not in self._disabled_slots:
+                self._pending_logit_feats[sid] = lf[i]
+
+    @torch.inference_mode()
     def on_forward_start(self, forward_batch: Any) -> None:
-        if not self.active:
+        if not self.active and not self._steer_router.has_vectors:
             return
         self._cur_forward_batch = forward_batch
         self._step_buf.clear()
+
+        if self.device.type == "cuda" and torch.cuda.is_current_stream_capturing():
+            self._cg_captured = True
+            if self._steer_router.has_vectors:
+                self._steer_router.clear_for_dummy()
+            return
+
+        # Determine step token count & padded width (for CUDA graph safety + dynamic growth)
+        fmode = getattr(forward_batch, "forward_mode", None)
+        is_extend = bool(fmode is not None and fmode.is_extend())
+        req_pool = getattr(forward_batch, "req_pool_indices", None)
+        req_slots = req_pool.detach().cpu().tolist() if isinstance(req_pool, torch.Tensor) else (list(req_pool) if req_pool is not None else [])
+        input_ids = getattr(forward_batch, "input_ids", None)
+        padded_tokens = int(input_ids.shape[0]) if isinstance(input_ids, torch.Tensor) else 0
+
+        if is_extend:
+            ext_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
+            if ext_lens is None:
+                ext_t = getattr(forward_batch, "extend_seq_lens", None)
+                ext_lens = ext_t.detach().cpu().tolist() if isinstance(ext_t, torch.Tensor) else None
+            toks_per_req = [int(x) for x in ext_lens] if ext_lens is not None else ([1] * len(req_slots))
+        else:
+            toks_per_req = [1] * len(req_slots)
+
+        tot_tokens = max(sum(toks_per_req), padded_tokens)
+        if tot_tokens > self.max_cg_tokens:
+            self._ensure_capture_capacity(tot_tokens)
+
+        if self._steer_router.has_vectors:
+            req_keys = [str(int(s)) for s in req_slots]
+            merged_dirs: dict[str, list[SteerDirective]] = {}
+            for sid_raw, rkey in zip(req_slots, req_keys):
+                sid = int(sid_raw)
+                dirs: list[SteerDirective] = []
+                raw_spec = self._slot_steer_specs.get(sid)
+                if raw_spec:
+                    dirs.extend(parse_xsteer_directives(raw_spec))
+                auto_dirs = self._auto_steer_by_slot.get(sid)
+                if auto_dirs:
+                    dirs.extend(auto_dirs)
+                if dirs:
+                    merged_dirs[rkey] = dirs
+            self._steer_router.prepare_step(
+                req_ids=req_keys,
+                num_scheduled_tokens=toks_per_req,
+                directives_by_req=merged_dirs,
+                padded_tokens=padded_tokens,
+            )
 
     @torch.inference_mode()
     def on_forward_end(self, forward_batch: Any) -> None:
@@ -663,41 +950,76 @@ class SGLangXMonitorRuntime:
             self._cur_forward_batch = None
             return
         try:
+            if self._fused_capture is None:
+                return
             fmode = getattr(forward_batch, "forward_mode", None)
             is_extend = bool(fmode is not None and fmode.is_extend())
-
-            if len(self._step_buf) == self.n_layers:
-                # Eager prefill/extend or eager decode
-                stacked = torch.stack([self._step_buf[s] for s in range(self.n_layers)], dim=1)
-            elif (not is_extend) and self._cg_captured and self._cg_buf is not None:
-                # CUDA graph replay populated self._cg_buf directly inside the captured graph!
-                stacked = self._cg_buf
-            else:
-                return
-
-            T_tot, _, d_mod = stacked.shape
-            if self.d_model == 0:
-                self.d_model = int(d_mod)
 
             req_pool = getattr(forward_batch, "req_pool_indices", None)
             if req_pool is None:
                 return
-            req_slots = req_pool.detach().cpu().tolist()
+            req_slots = req_pool.detach().cpu().tolist() if isinstance(req_pool, torch.Tensor) else list(req_pool)
             bs = len(req_slots)
             if bs == 0:
+                return
+
+            # Fast bypass when every active slot has `x_monitor: false`
+            if self._disabled_slots and all(int(s) in self._disabled_slots for s in req_slots):
                 return
 
             if is_extend:
                 ext_lens = getattr(forward_batch, "extend_seq_lens_cpu", None)
                 if ext_lens is None:
                     ext_t = getattr(forward_batch, "extend_seq_lens", None)
-                    ext_lens = ext_t.detach().cpu().tolist() if ext_t is not None else [T_tot // bs] * bs
+                    ext_lens = ext_t.detach().cpu().tolist() if isinstance(ext_t, torch.Tensor) else None
+                if ext_lens is None:
+                    inp_ids = getattr(forward_batch, "input_ids", None)
+                    t_est = int(inp_ids.shape[0]) if isinstance(inp_ids, torch.Tensor) else bs
+                    ext_lens = [max(1, t_est // bs)] * bs
+                tot_ext = sum(int(x) for x in ext_lens)
+                if tot_ext <= 0:
+                    return
+                stacked = self._fused_capture.slice_tokens(tot_ext)
+                T_tot, _, d_mod = stacked.shape
+                if self.d_model == 0:
+                    self.d_model = int(d_mod)
+
                 ext_prefix_lens = getattr(forward_batch, "extend_prefix_lens_cpu", None)
                 if ext_prefix_lens is None:
                     ep_t = getattr(forward_batch, "extend_prefix_lens", None)
                     if ep_t is not None:
                         ext_prefix_lens = ep_t.detach().cpu().tolist() if hasattr(ep_t, "detach") else list(ep_t)
-                origin_ids_list = [self._slot_input_ids.get(int(s)) for s in req_slots]
+
+                # Filter out disabled slots if any
+                if self._disabled_slots and any(int(s) in self._disabled_slots for s in req_slots):
+                    kept_slots: list[int] = []
+                    kept_lens: list[int] = []
+                    kept_pref: list[int] = []
+                    kept_oids: list[Any] = []
+                    chunks: list[torch.Tensor] = []
+                    off = 0
+                    for idx, (s_raw, sl_raw) in enumerate(zip(req_slots, ext_lens)):
+                        sl = int(sl_raw)
+                        sid = int(s_raw)
+                        if sid not in self._disabled_slots and sl > 0 and off + sl <= T_tot:
+                            kept_slots.append(sid)
+                            kept_lens.append(sl)
+                            if ext_prefix_lens is not None and idx < len(ext_prefix_lens):
+                                kept_pref.append(int(ext_prefix_lens[idx]))
+                            kept_oids.append(self._slot_input_ids.get(sid))
+                            chunks.append(stacked[off : off + sl])
+                        off += sl
+                    if not kept_slots:
+                        return
+                    req_slots = kept_slots
+                    ext_lens = kept_lens
+                    ext_prefix_lens = kept_pref if ext_prefix_lens is not None else None
+                    origin_ids_list = kept_oids
+                    stacked = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+                    T_tot = int(stacked.shape[0])
+                else:
+                    origin_ids_list = [self._slot_input_ids.get(int(s)) for s in req_slots]
+
                 if self.multi_bank is not None:
                     self.multi_bank.on_prefill_step(
                         req_slots,
@@ -741,17 +1063,66 @@ class SGLangXMonitorRuntime:
                                     self._legacy_anchor_cache.popitem(last=False)
             else:
                 # Decode pass: 1 token per active request (guard padded CUDA graph batch sizes!)
+                stacked = self._fused_capture.slice_tokens(bs)
+                T_tot, _, d_mod = stacked.shape
+                if self.d_model == 0:
+                    self.d_model = int(d_mod)
                 n_use = min(bs, T_tot)
-                if self.multi_bank is not None:
-                    self.multi_bank.on_decode_step(req_slots[:n_use], stacked[:n_use])
+                active_indices = [i for i in range(n_use) if int(req_slots[i]) not in self._disabled_slots]
+                if not active_indices:
+                    return
+                active_slots = [int(req_slots[i]) for i in active_indices]
+                if len(active_indices) == n_use:
+                    d_stacked = stacked[:n_use]
                 else:
-                    for i in range(n_use):
-                        slot_id = int(req_slots[i])
+                    idx_t = torch.tensor(active_indices, dtype=torch.long, device=stacked.device)
+                    d_stacked = stacked.index_select(0, idx_t)
+
+                if self.multi_bank is not None:
+                    if self.needs_logit_feats:
+                        lfs = [self._pending_logit_feats.pop(sid, None) for sid in active_slots]
+                        if any(x is not None for x in lfs):
+                            zero4 = torch.zeros(4, dtype=torch.float32, device=d_stacked.device)
+                            d_lf = torch.stack([x if x is not None else zero4 for x in lfs], dim=0)
+                            self.multi_bank.on_decode_step(active_slots, d_stacked, logit_feats=d_lf)
+                        else:
+                            self.multi_bank.on_decode_step(active_slots, d_stacked)
+                    else:
+                        self.multi_bank.on_decode_step(active_slots, d_stacked)
+
+                    # Closed-loop monitor -> steer escalation for next decode step (t + 1)
+                    if self._steer_router.has_vectors and (
+                        self.auto_steer_policy.enabled
+                        or callable(getattr(self.multi_bank, "recommended_steering", None))
+                    ):
+                        rec_fn = getattr(self.multi_bank, "recommended_steering", None)
+                        for sid in active_slots:
+                            next_dirs: list[SteerDirective] = []
+                            if self.auto_steer_policy.enabled:
+                                rid = self._slot_rids.get(sid, str(sid))
+                                snap = self.multi_bank.build_payload(
+                                    sid,
+                                    session_id=rid,
+                                    event_type="stream_update",
+                                    release=False,
+                                    cuda_graph_captured=self._cg_captured,
+                                )
+                                next_dirs.extend(self.auto_steer_policy.update_from_payload(rid, snap))
+                            if callable(rec_fn):
+                                rec_spec = rec_fn(sid)
+                                if rec_spec:
+                                    next_dirs.extend(parse_xsteer_directives(rec_spec))
+                            if next_dirs:
+                                self._auto_steer_by_slot[sid] = next_dirs
+                            else:
+                                self._auto_steer_by_slot.pop(sid, None)
+                else:
+                    for i, slot_id in enumerate(active_slots):
                         st = self._req_states.get(slot_id)
                         if st is None:
                             st = _RequestState(self.n_layers, d_mod, self.device, self.win_size, self.dom_vmat)
                             self._req_states[slot_id] = st
-                        st.add_decode_tokens(stacked[i : i + 1])
+                        st.add_decode_tokens(d_stacked[i : i + 1])
         except Exception as exc:
             logger.debug("[xmonitor] Non-fatal hook capture exception: %s", exc)
         finally:
